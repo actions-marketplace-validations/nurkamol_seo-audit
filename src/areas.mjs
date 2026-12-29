@@ -22,6 +22,7 @@ export const CATEGORIES = [
   'Structured data',
   'Multilingual',
   'Sitemap & robots',
+  'AI & answer engines',
   'Site & security',
   'Performance',
 ];
@@ -31,7 +32,7 @@ const CATEGORY_OF = {
   noindex: 'Indexability', 'x-robots-noindex': 'Indexability', 'nofollow-page': 'Indexability',
   'page-status': 'Indexability', 'body-not-html': 'Indexability', unreachable: 'Indexability', 'nothing-crawlable': 'Indexability',
   'crawl-rate-limited': 'Indexability',
-  'rate-limited': 'Indexability',
+  'rate-limited': 'Indexability', 'crawler-blocked': 'Indexability',
   'canonical-missing': 'Indexability', 'canonical-multiple': 'Indexability',
   'canonical-other': 'Indexability', 'canonical-dead': 'Indexability',
   'canonical-redirects': 'Indexability', 'soft-404': 'Indexability',
@@ -49,6 +50,7 @@ const CATEGORY_OF = {
 
   // Links
   'broken-link': 'Links', 'orphan-page': 'Links', 'no-editorial-links': 'Links',
+  'fragment-missing': 'Links',
   'deep-page': 'Links', 'deep-page-more': 'Links', 'no-path-from-home': 'Links',
   'click-depth-skipped': 'Links', 'orphan-check-skipped': 'Links', 'link-no-text': 'Links', 'link-no-text-more': 'Links',
   'anchor-generic': 'Links', 'anchor-generic-more': 'Links',
@@ -64,6 +66,7 @@ const CATEGORY_OF = {
   'serves-differently': 'Indexability', 'compare-sampled': 'Indexability',
   'search-console': 'Site & security', 'search-console-unconfigured': 'Site & security',
   'search-console-failed': 'Site & security',
+  'search-console-striking': 'Site & security',
   'trailing-slash': 'Redirects', 'meta-refresh': 'Redirects',
   'redirect-dead': 'Redirects', 'redirect-broken': 'Redirects',
   'redirect-not-applied': 'Redirects', 'redirect-hops': 'Redirects',
@@ -102,13 +105,23 @@ const CATEGORY_OF = {
   excluded: 'Sitemap & robots',
   'sitemap-not-checked': 'Sitemap & robots',
   'rate-limit-slowed': 'Sitemap & robots',
+  'signature-unusable': 'Sitemap & robots',
   'robots-missing': 'Sitemap & robots', 'robots-blocks-all': 'Sitemap & robots',
   'robots-no-sitemap': 'Sitemap & robots', 'robots-blocks-sitemap-url': 'Sitemap & robots',
   'sitemap-lastmod-missing': 'Sitemap & robots', 'sitemap-lastmod-identical': 'Sitemap & robots',
-  'sitemap-lastmod-future': 'Sitemap & robots', 'llms-missing': 'Sitemap & robots',
+  'sitemap-lastmod-future': 'Sitemap & robots',
   'sitemap-duplicate-url': 'Sitemap & robots',
   'sitemap-not-indexable': 'Sitemap & robots', 'sitemap-too-many-urls': 'Sitemap & robots',
   'sitemap-too-large': 'Sitemap & robots',
+
+  // AI & answer engines
+  // What the answer engines are allowed to read, which is a question robots.txt
+  // already answers and nothing here estimates. llms.txt moved out of
+  // "Sitemap & robots" when this area arrived: it is addressed to assistants,
+  // not to crawlers, and it belongs beside the agents that read it.
+  'llms-missing': 'AI & answer engines',
+  'ai-crawler-blocked': 'AI & answer engines',
+  'ai-crawler-conflict': 'AI & answer engines',
 
   // Site & security
   'favicon-broken': 'Site & security', 'favicon-missing': 'Site & security',
@@ -116,6 +129,9 @@ const CATEGORY_OF = {
   // The note the hosted Worker leaves where the certificate checks would
   // have been. It belongs beside them, not in Other.
   'tls-expiring': 'Site & security',
+  'subdomain-takeover': 'Site & security', 'staging-indexable': 'Site & security',
+  'duplicate-host': 'Site & security', 'hosts-not-checked': 'Site & security',
+  'host-sweep-capped': 'Site & security',
   'tls-expired': 'Site & security', 'url-uppercase': 'Site & security',
   'url-underscore': 'Site & security', 'url-space': 'Site & security',
   'header-strict-transport-security': 'Site & security',

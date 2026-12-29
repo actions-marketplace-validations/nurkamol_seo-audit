@@ -8,6 +8,7 @@
 // deployment is not allowed to reach must not crawl.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import {
   handle, authorized, sameSecret, targetFor, pageLimit, progressText,
@@ -388,6 +389,26 @@ test('a stream carries the progress and then the report', async () => {
   assert.equal(record.opts.limit, 25);
 });
 
+test('a long crawl keeps the stream alive while it waits', async () => {
+  // A strict host asking for a sixty-second pause left this stream silent for
+  // a minute, and the macOS window — reading it through URLSession, which gives
+  // up after sixty idle seconds — reported "The request timed out." on a run
+  // the engine was patiently waiting out.
+  const slow = async (url) => {
+    await new Promise((r) => setTimeout(r, 120));
+    return { findings: [], meta: { origin: new URL(url).origin, pages: 1, requests: 1, ms: 120, date: '2026-11-15', ignored: 0 } };
+  };
+  const res = await handle(
+    get('/stream?url=https://example.com', { token: SECRET }),
+    env({ HEARTBEAT_MS: '20' }),
+    null,
+    { audit: slow, report: () => '<!doctype html>done' },
+  );
+  const body = await read(res);
+  assert.match(body, /^: still working$/m, 'something crosses the connection while the crawl is quiet');
+  assert.match(body, /event: done/, 'and the stream still ends with the report');
+});
+
 test('the report says the certificate was not checked, rather than dropping it', async () => {
   // A hosted report with two checks fewer than the CLI's, and no note saying
   // so, is a report that lies by omission: a missing finding reads exactly
@@ -500,4 +521,396 @@ test('only a runtime that cannot read a certificate says so', () => {
   // Set, but not to the one value that means yes.
   assert.equal(canReadCertificates({ CAN_READ_CERTIFICATES: 'true' }), false);
   assert.equal(canReadCertificates({ CAN_READ_CERTIFICATES: '0' }), false);
+});
+
+// --- the browser's half of the app ----------------------------------------
+
+test('the form is built from the table that knows every flag', async () => {
+  const res = await handle(get('/', { token: SECRET }), env());
+  const html = await read(res);
+
+  // It offered two inputs while the engine took a dozen parameters, so
+  // somebody at a browser reached a sixth of what somebody at a terminal did.
+  for (const name of ['limit', 'concurrency', 'external', 'sitemap', 'browser', 'os', 'userAgent', 'ignore']) {
+    assert.match(html, new RegExp(`name="${name}"`), `the form should offer ${name}`);
+  }
+  // The browser menu is the engine's own list, asked for rather than copied.
+  // The value stays the token the command line takes; only the label reads
+  // like a name, so the form is not a second vocabulary to keep in step.
+  assert.match(html, /<option value="googlebot">Googlebot<\/option>/);
+  assert.match(html, /<option value="macos">macOS<\/option>/);
+
+  // PageSpeed spends somebody's quota and Search Console reads somebody's
+  // account, so neither is drawn unless the deployment says they are the
+  // visitor's own to spend.
+  assert.doesNotMatch(html, /name="psi"/);
+  assert.doesNotMatch(html, /name="search-console"/);
+
+  const local = await read(await handle(get('/', { token: SECRET }),
+    env({ ALLOW_PSI: '1', ALLOW_SEARCH_CONSOLE: '1' })));
+  assert.match(local, /name="psi"/);
+  assert.match(local, /name="search-console"/);
+});
+
+test('every setting the form collects reaches the run', async () => {
+  const res = await handle(
+    get('/run?url=https://x.test&limit=9&concurrency=1&external=1&browser=Chrome&ignore=og-webp',
+      { token: SECRET }),
+    env({ ALLOWED_HOSTS: 'x.test' }),
+  );
+  const html = await read(res);
+  // A control somebody set and the engine never saw is worse than no control:
+  // it is a setting that quietly does nothing.
+  for (const pair of ['limit=9', 'concurrency=1', 'external=1', 'browser=Chrome', 'ignore=og-webp']) {
+    assert.ok(html.includes(pair), `the stream URL should carry ${pair}`);
+  }
+});
+
+test('a class the served pages use is a class the served pages style', () => {
+  // There are two stylesheets in this file: CHROME, which `shell()` serves on
+  // every page with a sidebar, and a second one inside `page()`. Adding a rule
+  // to the wrong one is invisible — the markup is right, the class is right,
+  // and the page renders unstyled. It has happened twice: the export links in
+  // one release and the kept-since filter in the next, which shipped with no
+  // styling at all because its CSS went into `page()`.
+  const home = readFileSync(new URL('../worker/index.mjs', import.meta.url), 'utf8');
+  const chrome = home.slice(home.indexOf('const CHROME = `'));
+  const chromeCss = chrome.slice(0, chrome.indexOf('`;'));
+
+  for (const cls of ['toast', 'since', 'kept']) {
+    assert.match(chromeCss, new RegExp(`\\.${cls}\\b|form\\.${cls}\\b`),
+      `.${cls} is used by a page shell() renders, so its rule belongs in CHROME`);
+  }
+});
+
+test('a deployed Worker has no library, and a local server does', async () => {
+  // Cloudflare has no filesystem, and a shared host keeping strangers' crawls
+  // is a thing nobody asked for. No store, no pages.
+  assert.equal((await handle(get('/reports', { token: SECRET }), env())).status, 404);
+
+  const rows = [];
+  const store = {
+    list: () => rows,
+    read: (id) => rows.find((r) => r.id === id)?.payload ?? null,
+    keep: () => null,
+    where: () => '/tmp/reports',
+    bytes: () => 1024,
+  };
+
+  const empty = await read(await handle(get('/reports', { token: SECRET }), env({ STORE: store })));
+  assert.match(empty, /Nothing kept yet/);
+
+  rows.push({
+    id: '11111111-1111-4111-8111-111111111111',
+    host: 'x.test', finishedAt: '2026-01-01T10:00:00Z', pages: 3, causes: 2, score: 74,
+    payload: { meta: { origin: 'https://x.test', pages: 3, date: '2026-01-01' }, findings: [], causes: [] },
+  });
+  const listed = await read(await handle(get('/reports', { token: SECRET }), env({ STORE: store })));
+  assert.match(listed, /x\.test/);
+  // The column is headed SCORE, so the cell is the number. Repeating "/100" on
+  // every row is the header said again, once per line.
+  assert.match(listed, /<td class="n">74<\/td>/);
+  assert.match(listed, /<th class="n[^"]*">\s*<a[^>]*>Score/i, 'and the column can be sorted by');
+
+  // The date filter, which is the same function the CLI's --reports uses.
+  rows.push({
+    id: '22222222-2222-4222-8222-222222222222',
+    host: 'y.test', finishedAt: '2026-06-01T10:00:00Z', pages: 5, causes: 1, score: 90,
+    payload: { meta: { origin: 'https://y.test', pages: 5, date: '2026-06-01' }, findings: [], causes: [] },
+  });
+
+  const since = await read(await handle(
+    get('/reports?since=2026-03-01', { token: SECRET }), env({ STORE: store })));
+  // The list is grouped under a heading per host, so those are what the filter
+  // moves. Asserted on the headings rather than on the page: the sidebar lists
+  // every run whatever the filter says, deliberately — it is navigation, and a
+  // filter that hides the way back out is a worse page than an unfiltered one.
+  const sitesIn = (page) => [...page.matchAll(/\/reports\/[\w-]{36}">([\w.]+)</g)].map((m) => m[1]);
+  assert.deepEqual(sitesIn(since), ['y.test'], 'only the newer run is in the table');
+  assert.match(since, /1 of 2 kept/, 'and it says how many it is not showing');
+
+  // Sorting is a different URL, so it works before any script has run and can
+  // be bookmarked. The header of the column in use says which way it is going.
+  const byScore = await handle(
+    get('/reports?sort=score&dir=asc', { token: SECRET }), env({ STORE: store }));
+  const scored = await read(byScore);
+  const order = [...scored.matchAll(/\/reports\/\w{8}-[\w-]+">([xy])\.test</g)].map((m) => m[1]);
+  assert.deepEqual(order, ['x', 'y'], 'lowest score first when asked for ascending');
+  assert.match(scored, /aria-sort="ascending"/);
+
+  // And it is remembered, so the next visit with no query opens where this one
+  // left off rather than back at the default.
+  const remembered = byScore.headers.get('set-cookie');
+  assert.ok(remembered, 'the view asked for is remembered');
+  const returning = await read(await handle(
+    get('/reports', { token: SECRET, headers: { cookie: remembered.split(';')[0] } }),
+    env({ STORE: store })));
+  assert.deepEqual(
+    [...returning.matchAll(/\/reports\/\w{8}-[\w-]+">([xy])\.test</g)].map((m) => m[1]),
+    ['x', 'y'],
+    'a bare /reports honours the cookie',
+  );
+
+  // A date that hides everything must not look like an empty library: one of
+  // those means "widen the date" and the other means "go and run something".
+  const none = await read(await handle(
+    get('/reports?since=2030-01-01', { token: SECRET }), env({ STORE: store })));
+  assert.match(none, /None of the 2 kept runs/);
+  assert.doesNotMatch(none, /Nothing kept yet/);
+
+  // A date it cannot read is said out loud and changes nothing, rather than
+  // silently filtering to everything or to nothing.
+  const bad = await read(await handle(
+    get('/reports?since=nonsense', { token: SECRET }), env({ STORE: store })));
+  assert.deepEqual(sitesIn(bad).sort(), ['x.test', 'y.test'], 'nothing was filtered out');
+  assert.match(bad, /nothing was filtered/);
+
+  // And one of them opens as the same report every other front end draws.
+  const one = await read(await handle(
+    get('/reports/11111111-1111-4111-8111-111111111111', { token: SECRET }), env({ STORE: store })));
+  assert.match(one, /^<!doctype html>/i);
+  assert.match(one, /x\.test/);
+});
+
+test('a comparison needs two, and says when it matched by path', async () => {
+  const run = (origin, date, findings) => ({
+    meta: { origin, pages: 2, date },
+    findings,
+    causes: [],
+  });
+  const rows = [
+    { id: '11111111-1111-4111-8111-111111111111', payload:
+      run('https://old.test', '2026-01-01', [
+        { level: 'warn', id: 'desc-missing', title: 'No description', detail: 'x', url: 'https://old.test/a' },
+      ]) },
+    { id: '22222222-2222-4222-8222-222222222222', payload:
+      run('https://new.test', '2026-02-01', [
+        { level: 'error', id: 'h1-missing', title: 'No h1', detail: 'x', url: 'https://new.test/a' },
+      ]) },
+  ];
+  const store = {
+    list: () => rows,
+    read: (id) => rows.find((r) => r.id === id)?.payload ?? null,
+    keep: () => null,
+    where: () => '/tmp',
+    bytes: () => 0,
+  };
+
+  const one = await handle(get('/compare?run=11111111-1111-4111-8111-111111111111', { token: SECRET }),
+    env({ STORE: store }));
+  assert.equal(one.status, 400);
+  assert.match(await read(one), /Pick two/);
+
+  const both = await read(await handle(
+    get('/compare?run=11111111-1111-4111-8111-111111111111&run=22222222-2222-4222-8222-222222222222',
+      { token: SECRET }),
+    env({ STORE: store }),
+  ));
+  // Different origins, so the engine matched by path — and the page says so
+  // rather than leaving somebody to wonder why nothing lines up.
+  assert.match(both, /matched by path/);
+  assert.match(both, /Appeared/);
+  assert.match(both, /Gone/);
+});
+
+test('a preview is a page as well as a payload', async () => {
+  // /preview answers a client; /plan answers a person, and it is the button
+  // beside Audit. A preview nobody can reach is a preview nobody uses.
+  const res = await handle(get('/plan?url=not-a-url', { token: SECRET }), env());
+  assert.equal(res.status, 400);
+  assert.match(await read(res), /Not previewed/);
+});
+
+// --- the window, in a browser ---------------------------------------------
+
+test('a served report is the report, not a second rendering of it', async () => {
+  const { reportParts } = await import('../src/report.mjs');
+  const meta = { origin: 'https://x.test', pages: 3, date: '2026-01-01' };
+  const findings = [
+    { level: 'warn', id: 'desc-missing', title: 'No description', detail: 'x', url: 'https://x.test/a' },
+  ];
+  const rows = [{
+    id: '11111111-1111-4111-8111-111111111111',
+    host: 'x.test', finishedAt: '2026-01-01T10:00:00Z', pages: 3, causes: 1, score: 74,
+    payload: { meta, findings, causes: [] },
+  }];
+  const store = {
+    list: () => rows,
+    read: (id) => rows.find((r) => r.id === id)?.payload ?? null,
+    keep: () => null, where: () => '/tmp', bytes: () => 0,
+  };
+
+  const html = await read(await handle(
+    get('/reports/11111111-1111-4111-8111-111111111111', { token: SECRET }), env({ STORE: store })));
+
+  // The report's own body, character for character — the served page composes
+  // the same parts `--html` writes rather than drawing its own version. Two
+  // renderings of one report is exactly the drift this project refuses.
+  const parts = reportParts(findings, meta, {});
+  assert.ok(html.includes(parts.body), 'the served page should carry the report body verbatim');
+  assert.ok(html.includes('--error:'), 'and the report stylesheet, not a second one');
+
+  // The window's chrome around it: the sidebar the macOS app has, with the run
+  // that is on screen marked as the one on screen.
+  assert.match(html, /class="side"/);
+  assert.match(html, /New audit/);
+  assert.match(html, /aria-current="page"/);
+  // 74 is fair, not good — the same thresholds gradeOf() uses.
+  assert.match(html, /class="chip fair">74/);
+});
+
+test('a deployed Worker serves a document, not a window', async () => {
+  // No store means no library, so there is no sidebar to draw and the report
+  // has to stand alone — which is what a hosted report has always been.
+  const html = await read(await handle(get('/', { token: SECRET }), env()));
+  assert.doesNotMatch(html, /class="run"/);
+  // The form is still the form.
+  assert.match(html, /name="url"/);
+});
+
+test('the score chip changes colour where the dial does', async () => {
+  const rows = (score) => [{
+    id: '11111111-1111-4111-8111-111111111111', host: 'x.test',
+    finishedAt: '2026-01-01T10:00:00Z', pages: 1, causes: 0, score,
+  }];
+  const at = async (score) => read(await handle(get('/', { token: SECRET }), env({
+    STORE: { list: () => rows(score), read: () => null, keep: () => null, where: () => '/tmp', bytes: () => 0 },
+  })));
+
+  // gradeOf()'s thresholds, so a dial in the window and a chip here never
+  // disagree about what 80 looks like.
+  assert.match(await at(80), /chip good/);
+  assert.match(await at(79), /chip fair/);
+  assert.match(await at(60), /chip fair/);
+  assert.match(await at(59), /chip poor/);
+});
+
+// --- saving a report from the window --------------------------------------
+// The macOS app has had an Export menu since it shipped and the browser had
+// none, so somebody on Linux could read a report and not save one. Downloads
+// rather than a native dialog: it works in a plain browser as well as in the
+// desktop shell, and the shell gaining a control the served UI lacks is the one
+// thing it must not do.
+
+const keptStore = (payload) => {
+  const rows = [{ id: '11111111-1111-4111-8111-111111111111', host: 'x.test',
+    finishedAt: '2026-01-01T10:00:00Z', pages: 2, causes: 0, score: 90 }];
+  return {
+    list: () => rows,
+    read: (id) => (id === rows[0].id ? payload : null),
+    keep: () => null, where: () => '/tmp', bytes: () => 0,
+  };
+};
+
+test('every format the engine can write can be saved from the window', async () => {
+  const { FORMATS } = await import('../src/exports.mjs');
+  const payload = {
+    meta: { origin: 'https://x.test', pages: 2, date: '2026-01-01' },
+    findings: [{ level: 'warn', id: 'desc-missing', title: 'No description', detail: 'x', url: 'https://x.test/a' }],
+    causes: [],
+    sitemap: { xml: '<urlset/>', urls: [], added: [], refused: null },
+    llms: { text: '# x.test\n', urls: [], sections: 1, refused: null },
+    schema: { json: '{"generated":[]}\n', generated: [], skipped: {}, refused: null },
+  };
+  const store = keptStore(payload);
+
+  for (const format of FORMATS) {
+    const res = await handle(
+      get(`/reports/11111111-1111-4111-8111-111111111111/export?as=${format.id}`, { token: SECRET }),
+      env({ STORE: store }),
+    );
+    assert.equal(res.status, 200, `${format.id} should save`);
+    // A name somebody can find again, and that sorts.
+    assert.match(
+      res.headers.get('content-disposition') ?? '',
+      new RegExp(`attachment; filename="seo-audit-x\\.test-\\d{4}-\\d{2}-\\d{2}\\.${format.extension}"`),
+      `${format.id} should be named for the site and the day`,
+    );
+    assert.ok((await read(res)).length > 5, `${format.id} wrote almost nothing`);
+  }
+});
+
+// The refusal is the useful half. An empty file would look like a working
+// export; a page saying which run would have built one does not.
+test('a format this run did not build says so instead of downloading nothing', async () => {
+  const store = keptStore({ meta: { origin: 'https://x.test', pages: 2, date: '2026-01-01' }, findings: [], causes: [] });
+  const res = await handle(
+    get('/reports/11111111-1111-4111-8111-111111111111/export?as=llms', { token: SECRET }),
+    env({ STORE: store }),
+  );
+  assert.equal(res.status, 409);
+  const page = await read(res);
+  assert.match(page, /No llms.txt to save/);
+  assert.match(page, /did not build an llms.txt/);
+
+  // And a format or a report that does not exist is a 404, not a blank file.
+  assert.equal((await handle(
+    get('/reports/11111111-1111-4111-8111-111111111111/export?as=nonsense', { token: SECRET }),
+    env({ STORE: store }))).status, 404);
+  assert.equal((await handle(
+    get('/reports/22222222-2222-4222-8222-222222222222/export?as=html', { token: SECRET }),
+    env({ STORE: store }))).status, 404);
+});
+
+// Found by clicking the links rather than by writing this test: a run started
+// from the browser never asked the engine to build the sitemap, the llms.txt or
+// the structured data, so three of the seven Save-as links were permanently
+// refused for every Linux and Windows user. The macOS window has always asked.
+test('a run started from the browser builds everything it will offer to save', async () => {
+  const html = await read(await handle(
+    get('/run?url=https://x.test&limit=5', { token: SECRET }),
+    env({ ALLOWED_HOSTS: 'x.test' }),
+  ));
+  for (const wanted of ['sitemap-out=1', 'llms-out=1', 'schema-out=1']) {
+    assert.ok(html.includes(wanted), `the run should ask for ${wanted}`);
+  }
+});
+
+test('a report in the window offers the whole list, refusals included', async () => {
+  const { FORMATS } = await import('../src/exports.mjs');
+  const store = keptStore({ meta: { origin: 'https://x.test', pages: 2, date: '2026-01-01' }, findings: [], causes: [] });
+  const page = await read(await handle(
+    get('/reports/11111111-1111-4111-8111-111111111111', { token: SECRET }), env({ STORE: store })));
+
+  // Offered even where the run built nothing: following the link lands on the
+  // reason, which is more use than a control missing without saying why.
+  const { filenameFor } = await import('../src/exports.mjs');
+  for (const format of FORMATS) {
+    assert.match(page, new RegExp(`as=${format.id}"`), `${format.id} should be offered`);
+    // And the link says what it returns. The desktop shell names a download
+    // after the last path segment — Tauri gives its handler a URL and no
+    // headers — so a link ending in `/export` saved every format as a file
+    // called `export` with no extension. Issue #2.
+    const name = filenameFor(format.id, 'x.test');
+    assert.ok(page.includes(`/export/${encodeURIComponent(name)}?as=${format.id}`),
+      `${format.id} should be linked by its file name, not as a bare /export`);
+  }
+});
+
+test('an export link names the file, and the old bare URL still works', async () => {
+  const { filenameFor } = await import('../src/exports.mjs');
+  const store = keptStore({
+    meta: { origin: 'https://x.test', pages: 2, date: '2026-01-01' }, findings: [], causes: [],
+  });
+  const id = '11111111-1111-4111-8111-111111111111';
+  const name = filenameFor('markdown', 'x.test');
+
+  // The named form is what the export bar now links to.
+  const named = await handle(get(`/reports/${id}/export/${encodeURIComponent(name)}?as=markdown`,
+    { token: SECRET }), env({ STORE: store }));
+  assert.equal(named.status, 200);
+  assert.match(named.headers.get('content-disposition'), new RegExp(`filename="${name}"`));
+
+  // The bare form is what everybody bookmarked, and it keeps working. The name
+  // in the path is decoration for whoever saves the file; `?as=` is still the
+  // only thing that decides the format.
+  const bare = await handle(get(`/reports/${id}/export?as=markdown`, { token: SECRET }),
+    env({ STORE: store }));
+  assert.equal(bare.status, 200);
+  assert.equal(await read(bare), await read(named));
+
+  // A name in the path never overrules `?as=`.
+  const lying = await handle(get(`/reports/${id}/export/anything.csv?as=markdown`, { token: SECRET }),
+    env({ STORE: store }));
+  assert.match(lying.headers.get('content-type'), /markdown/);
 });

@@ -9,8 +9,12 @@ import { dirname, join } from 'node:path';
 import { serialize, parse, diff } from '../src/baseline.mjs';
 import { parseRedirectMap } from '../src/redirects.mjs';
 import { describe } from '../src/sitemap.mjs';
+import { describeLlms } from '../src/llms.mjs';
+import { describeSchema } from '../src/schema.mjs';
 import { askForSite, isInteractive, invocation } from '../src/prompt.mjs';
 import { userAgentFor, BROWSER_NAMES, OS_NAMES, thisPlatform } from '../src/agents.mjs';
+import { parseSignature } from '../src/signature.mjs';
+import { readSignatureFile, signatureForHost } from '../src/config.mjs';
 
 const HELP = `
   seo-audit — crawl a site's sitemap and check every page
@@ -32,6 +36,19 @@ const HELP = `
                        page that answered 200, is HTML, is indexable and is
                        its own canonical. Refuses on a crawl that did not
                        see the whole site, rather than writing a short one
+    --write-llms <file>
+                       write the llms.txt this site should have had — its own
+                       titles and descriptions, grouped by section, in the
+                       llmstxt.org format. Nothing is generated or rewritten,
+                       and it refuses on a partial crawl for the same reason
+    --write-schema <file>
+                       write the JSON-LD this site could add: WebSite,
+                       Organization and BreadcrumbList, built only from
+                       strings the crawl actually read. A page whose trail
+                       has an uncrawled step is skipped rather than given a
+                       name invented from its slug
+    --reports [date]   list the runs kept on this machine and stop; with a
+                       date, only those finished on or after it
     --since <date>     crawl only URLs the sitemap says changed on or after
                        this date. Refuses when lastmod cannot answer it —
                        absent, or one build stamp on every URL
@@ -60,12 +77,29 @@ const HELP = `
     --limit <n>        maximum pages to check (default 200)
     --concurrency <n>  parallel requests (default 6)
     --sitemap <url>    sitemap location, if not declared in robots.txt
+    --signature <file> a crawler signature from the store's own Shopify admin
+                       (Online Store → Preferences → Crawler access): the
+                       Signature-Input and Signature values, one per line with
+                       their names. Sent to the audited host and nowhere else.
+                       Without this, ~/.config/seo-audit/signatures/<host>.txt
+                       is used when it exists
     --redirects <file> a migration's redirect map (Netlify _redirects shape:
                        "/old /new 301" per line). Every old URL is asked for,
                        and what actually happens is reported
     --check-external   also check links pointing off the site. Off by default:
                        other people's servers rate-limit and bot-block, so only
                        a 404, a 410 or no answer at all is ever reported
+    --hosts            also audit the rest of the domain. Asks certificate
+                       transparency what other hosts exist, resolves them and
+                       fetches the ones that are live: a staging copy open to
+                       the index, a subdomain whose CNAME points at a service
+                       that is gone, a second host serving the same site.
+                       Off by default here and on by default in the window and
+                       the Raycast extension — those are watched, this is a
+                       build step, and it calls a third party either way
+    --no-open          with --serve, do not open a browser. It opens one when
+                       a person ran the command and never when something else
+                       did, so this is only for the person who wants neither
     --serve [port]     open the same form the hosted version serves, on this
                        machine (default 4321). No account, no bill, and none of
                        the limits a Worker has — the crawl is only bounded by
@@ -136,10 +170,21 @@ function parseArgs(argv) {
     else if (arg === '--verbose') opts.verbose = true;
     else if (arg === '--dry-run') opts.dryRun = true;
     else if (arg === '--since') opts.since = value();
+    // The only flag here whose value is optional: `--reports` lists everything
+    // kept, `--reports 2026-08-01` lists what was kept since. Peeked rather
+    // than consumed, so `--reports` followed by nothing, or by another flag,
+    // does not swallow it.
+    else if (arg === '--reports') {
+      const next = argv[i + 1];
+      opts.reports = next !== undefined && !next.startsWith('-') ? argv[++i] : true;
+    }
     // Repeatable: one pattern per flag reads better than one flag with a
     // comma-separated list, and a URL can contain a comma.
     else if (arg === '--exclude') (opts.exclude ??= []).push(value());
     else if (arg === '--write-sitemap') opts.writeSitemap = value();
+    else if (arg === '--write-llms') opts.writeLlms = value();
+    else if (arg === '--write-schema') opts.writeSchema = value();
+    else if (arg === '--no-open') opts.noOpen = true;
     else if (arg === '--md') opts.md = value();
     else if (arg === '--html') opts.html = value();
     else if (arg === '--json') opts.json = value();
@@ -149,8 +194,10 @@ function parseArgs(argv) {
     else if (arg === '--limit') opts.limit = Number(value());
     else if (arg === '--concurrency') opts.concurrency = Number(value());
     else if (arg === '--sitemap') opts.sitemap = value();
+    else if (arg === '--signature') opts.signature = value();
     else if (arg === '--redirects') opts.redirects = value();
     else if (arg === '--check-external') opts.checkExternal = true;
+    else if (arg === '--hosts') opts.hosts = true;
     else if (arg === '--user-agent') opts.userAgent = value();
     else if (arg === '--serve') {
       // The port is optional: --serve on its own, or --serve 8080.
@@ -249,6 +296,32 @@ if (opts.compareAs) {
   opts.compareAs = { ua, label: opts.compareAs };
 }
 
+// The store's permission for this crawl. A file named on the command line is
+// read now and refused loudly: a signature that silently failed to load would
+// send the run out unsigned, and an unsigned Shopify crawl being refused looks
+// exactly like a signed one being refused. Otherwise each host is looked up
+// where every front end on this machine looks, and a broken file there is
+// reported in the run rather than stopping it.
+if (opts.signature) {
+  const text = readSignatureFile(opts.signature);
+  if (text === null) {
+    console.error(`  --signature: cannot read ${opts.signature}`);
+    process.exit(2);
+  }
+  let parsed;
+  try {
+    parsed = parseSignature(text);
+  } catch (err) {
+    console.error(`  --signature: ${err.message}`);
+    process.exit(2);
+  }
+  opts.signatureFor = () => parsed;
+  opts.explicitSignature = true;
+} else {
+  opts.signatureFor = (host) => signatureForHost(host);
+}
+delete opts.signature;
+
 if (opts.failOn === 'new' && !opts.baseline) {
   console.error('  --fail-on new needs --baseline <file> to compare against.');
   process.exit(2);
@@ -279,6 +352,57 @@ const live = (origin) =>
 // One site or twenty: the same options, resolved the same way. A site entry in
 // the config may carry its own overrides, which land on top of the shared ones.
 let sites = resolveSites(cli.targets ?? [], file);
+
+// A named signature file answers for whichever host is audited, which is right
+// for one store and wrong for anything that audits several: a portfolio would
+// send one store's credential to every site in it, and the local server to
+// every site anybody types into the window. Per-host files have no such
+// problem — each is looked up by the host it is named for.
+if (opts.explicitSignature && (sites.length > 1 || opts.serve !== undefined)) {
+  console.error(
+    '  --signature is for one store. For several, or for the window, save each as\n' +
+      '  ~/.config/seo-audit/signatures/<host>.txt and it is used for that host only.',
+  );
+  process.exit(2);
+}
+delete opts.explicitSignature;
+
+// The runs kept on this machine. Also a different program: it reads the same
+// folder the window and `--serve` read, and crawls nothing.
+if (opts.reports !== undefined) {
+  const { library } = await import('../src/library.mjs');
+  const { sinceWhen, keptSince } = await import('../src/kept.mjs');
+  const asked = sinceWhen(opts.reports === true ? null : opts.reports);
+  if (asked.error) {
+    console.error(`\n  --reports wants ${asked.error}\n`);
+    process.exit(2);
+  }
+
+  const store = library();
+  const all = store.list();
+  const rows = keptSince(all, asked.at);
+
+  if (!all.length) {
+    console.log(`\n  Nothing kept yet. Finished runs are kept in ${store.where()}\n`);
+  } else if (!rows.length) {
+    // Saying how many were skipped, because an empty list and an empty library
+    // read identically and only one of them means "widen the date".
+    console.log(`\n  None of the ${all.length} kept runs finished on or after that date.\n`);
+  } else {
+    const width = Math.max(...rows.map((r) => (r.site ?? '').length));
+    console.log('');
+    for (const row of rows) {
+      const when = String(row.finishedAt ?? '').slice(0, 10);
+      const score = row.score === undefined || row.score === null ? '  —' : String(row.score).padStart(3);
+      console.log(
+        `  ${(row.site ?? '').padEnd(width)}  ${when}  ${String(row.pages ?? '?').padStart(5)} pages  ${score}`,
+      );
+    }
+    const shown = rows.length === all.length ? `${all.length}` : `${rows.length} of ${all.length}`;
+    console.log(`\n  ${shown} kept in ${store.where()}\n`);
+  }
+  process.exit(0);
+}
 
 // The local UI, which is a different program from here on: no target, no
 // report file, and it runs until interrupted.
@@ -319,6 +443,19 @@ if (opts.serve !== undefined) {
     process.stdin.resume();
     process.stdin.on('end', () => process.exit(0));
     process.stdin.on('close', () => process.exit(0));
+  }
+
+  // Opened for a person, never for a parent. The same distinction the pipe
+  // check above already makes: somebody who typed `--serve` wants the page,
+  // and the macOS window — which spawns this and draws its own report — would
+  // get a browser it never asked for on every launch.
+  //
+  // This is the whole of "the desktop UI for Linux and Windows": a command that
+  // opens a window. Failing to open one is not a reason to refuse to serve, so
+  // the URL is printed either way and nothing here throws.
+  if (!stdinIsPipe && !opts.noOpen) {
+    const { openUrl } = await import('../src/open-url.mjs');
+    if (!openUrl(url)) console.log('  Open that address yourself — this system has no launcher I know.\n');
   }
 } else {
 
@@ -402,12 +539,12 @@ if (sites.length > 1) {
     const siteOpts = optionsForSite(opts, site.overrides);
     // Sites run one at a time on purpose: interleaved progress from twenty
     // hosts is unreadable, and each audit is already parallel internally.
-    const { findings, meta } = await audit(site.url, {
+    const { findings, meta, score } = await audit(site.url, {
       ...siteOpts,
       onNote: (m) => !opts.quiet && process.stderr.write(`      ${m}\n`),
       onProgress: live(site.url),
     });
-    runs.push({ findings, meta });
+    runs.push({ findings, meta, score });
   }
 
   if (!opts.quiet) console.log(portfolio(runs));
@@ -417,7 +554,11 @@ if (sites.length > 1) {
     writeFileSync(
       opts.json,
       JSON.stringify(
-        { tool: 'seo-audit', date: runs[0]?.meta.date, sites: runs.map((r) => ({ ...r.meta, findings: r.findings })) },
+        {
+          tool: 'seo-audit',
+          date: runs[0]?.meta.date,
+          sites: runs.map((r) => ({ ...r.meta, score: r.score, findings: r.findings })),
+        },
         null,
         2,
       ),
@@ -455,7 +596,7 @@ if (!opts.quiet && opts.settle) {
   process.stderr.write(`  waiting up to ${opts.settle}s for the site to serve consistent HTML …\n`);
 }
 
-const { findings, meta, sitemap } = await audit(target, {
+const { findings, meta, sitemap, llms, schema, score } = await audit(target, {
   ...opts,
   onNote: (m) => !opts.quiet && process.stderr.write(`  ${m}\n`),
   onProgress: live(target),
@@ -467,6 +608,14 @@ const { findings, meta, sitemap } = await audit(target, {
 if (opts.writeSitemap && sitemap) {
   if (sitemap.xml) writeFileSync(opts.writeSitemap, sitemap.xml);
   process.stderr.write('\n' + describe(sitemap, opts.writeSitemap));
+}
+if (opts.writeLlms && llms) {
+  if (llms.text) writeFileSync(opts.writeLlms, llms.text);
+  process.stderr.write('\n' + describeLlms(llms, opts.writeLlms));
+}
+if (opts.writeSchema && schema) {
+  if (schema.json) writeFileSync(opts.writeSchema, schema.json);
+  process.stderr.write('\n' + describeSchema(schema, opts.writeSchema));
 }
 
 // --- Compare against another deployment, if asked -----------------------
@@ -499,12 +648,12 @@ if (opts.baseline && !against) {
 
 // --- Report -------------------------------------------------------------
 if (!opts.quiet) {
-  console.log(comparison ? diffReport(comparison) : terminal(findings, meta));
+  console.log(comparison ? diffReport(comparison) : terminal(findings, meta, { score }));
 }
-if (opts.md) writeFileSync(opts.md, markdown(findings, meta));
-if (opts.html) writeFileSync(opts.html, html(findings, meta));
-if (opts.json) writeFileSync(opts.json, serialize(findings, meta, { full: true }));
-if (opts.csv) writeFileSync(opts.csv, csv(findings, meta));
+if (opts.md) writeFileSync(opts.md, markdown(findings, meta, { score }));
+if (opts.html) writeFileSync(opts.html, html(findings, meta, { score }));
+if (opts.json) writeFileSync(opts.json, serialize(findings, meta, { full: true, score }));
+if (opts.csv) writeFileSync(opts.csv, csv(findings, meta, { score }));
 if (!opts.quiet && (opts.md || opts.html || opts.json)) {
   console.log(`  ${[opts.md, opts.html, opts.json].filter(Boolean).join('  ')}\n`);
 }

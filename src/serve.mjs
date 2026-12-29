@@ -13,6 +13,8 @@ import { Readable } from 'node:stream';
 import { randomUUID } from 'node:crypto';
 
 import { handle } from '../worker/index.mjs';
+import { library } from './library.mjs';
+import { signatureForHost } from './config.mjs';
 
 /** Start the local UI. Returns `{ url, close }`.
  *
@@ -43,12 +45,34 @@ export async function serve({ port = 4321, host = '127.0.0.1', maxPages, allowed
     // person whose account it is; a deployed Worker leaves this unset, where
     // `?search-console=` would hand a stranger somebody else's traffic data.
     ALLOW_SEARCH_CONSOLE: '1',
+    // Same reasoning again: enumerating the domain calls crt.sh, which is free,
+    // unauthenticated and rate-limited by IP. On the loopback address that
+    // budget is the caller's own to spend. A deployed Worker leaves this unset,
+    // where every visitor would be spending one shared address's allowance.
+    ALLOW_HOSTS: '1',
     // This is Node, so `node:tls` works and the certificate checks are real.
     // Cloudflare leaves this unset and gets the `tls-not-checked` note instead.
     // The macOS window talks to this server, and was being handed a hosted
     // runtime's limitation along with a note claiming to be the hosted version.
     CAN_READ_CERTIFICATES: '1',
   };
+
+  // Every finished run, kept — and kept in the folder the macOS window already
+  // uses, so a crawl started in one is in the other's list a second later.
+  //
+  // Handed over as an object rather than imported by the Worker, which must
+  // stay web-standard: this is `node:fs`, and Cloudflare has no filesystem. A
+  // deployed Worker is passed nothing and simply has no library, which is the
+  // right answer for a shared host — keeping strangers' crawls is a thing
+  // nobody asked for.
+  env.STORE = library();
+
+  // Crawler signatures, the same way: read here, where there is a filesystem,
+  // and handed to the Worker as a function. Per host only — the window audits
+  // whatever is typed into it, so a signature has to be found by the host it
+  // was made for or not at all. Read on each run, so a file saved while the
+  // window is open is used by the next audit without a restart.
+  env.signatureFor = (host) => signatureForHost(host);
 
   const server = createServer(async (incoming, outgoing) => {
     try {

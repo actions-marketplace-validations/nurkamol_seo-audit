@@ -9,6 +9,9 @@
 import { fingerprint } from './dupes.mjs';
 const stripTags = (s) => s.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
 
+/** The same, tolerant of the null a missing element gives. */
+const decodeText = (s) => (s === null || s === undefined ? s : decode(String(s)).trim());
+
 const decode = (s) =>
   s
     .replace(/&amp;/g, '&')
@@ -25,7 +28,36 @@ const decode = (s) =>
     .replace(/&hellip;/g, '…')
     .replace(/&(l|r)squo;/g, "'")
     .replace(/&(l|r)dquo;/g, '"')
-    .replace(/&#(\d+);/g, (_, code) => String.fromCodePoint(Number(code)));
+    // The symbols that turn up in a title bar: a price, a company name, a spec.
+    .replace(/&pound;/g, '£')
+    .replace(/&euro;/g, '€')
+    .replace(/&yen;/g, '¥')
+    .replace(/&cent;/g, '¢')
+    .replace(/&copy;/g, '©')
+    .replace(/&reg;/g, '®')
+    .replace(/&trade;/g, '™')
+    .replace(/&deg;/g, '°')
+    .replace(/&times;/g, '×')
+    .replace(/&middot;/g, '·')
+    .replace(/&bull;/g, '•')
+    .replace(/&apos;/g, "'")
+    // Numeric references, decimal and hexadecimal. Hex was missing entirely,
+    // and `&#x2019;` is what a CMS emits for the apostrophe in "Widget's" — so
+    // a title with an apostrophe in it arrived with "&#x2019;" in the middle
+    // and was five characters longer than Google measures it.
+    .replace(/&#(\d+);/g, (_, code) => codePoint(Number(code)))
+    .replace(/&#x([0-9a-f]+);/gi, (_, code) => codePoint(Number.parseInt(code, 16)));
+
+/** A code point, or the entity left alone. `String.fromCodePoint` throws on
+ *  anything outside Unicode, and a malformed entity in one page's title is not
+ *  a reason for the crawl to stop. */
+function codePoint(value) {
+  try {
+    return String.fromCodePoint(value);
+  } catch {
+    return '';
+  }
+}
 
 /** Attribute value from a tag string: attr(`<img alt="x">`, 'alt') → 'x'
  *
@@ -141,6 +173,42 @@ export function parseHtml(rawHtml, pageUrl) {
   const origin = new URL(pageUrl).origin;
   const internal = (list) => hrefs(list).filter((h) => h.startsWith(origin));
 
+  // Every id this page defines, plus the old `<a name>` form browsers still
+  // honour. Collected so another page's link to `#installing` can be checked
+  // against what is actually there — the fragment is thrown away everywhere
+  // else in this file, deliberately, because no other check has a use for it.
+  const anchorIds = [
+    ...[...markup.matchAll(/<[a-z][^>]*\bid\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi)]
+      .map((m) => m[1].replace(/^['"]|['"]$/g, '')),
+    ...[...markup.matchAll(/<a\b[^>]*\bname\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi)]
+      .map((m) => m[1].replace(/^['"]|['"]$/g, '')),
+  ].filter(Boolean);
+
+  // Internal links that name a place *within* a page: `/guide#installing`, and
+  // `#installing` on the page itself. Both are checkable against `anchorIds`
+  // once the crawl holds every page, and both break the same way — a heading
+  // gets renamed and the link still resolves, landing silently at the top.
+  //
+  // Dropped here rather than reported later: `#top` is honoured by browsers
+  // with no element to match, and `#:~:text=` is a text fragment, which names
+  // words rather than an id.
+  const fragmentLinks = anchors
+    .map((tag) => attr(tag, 'href'))
+    .filter((href) => href && !/^(mailto:|tel:|javascript:|data:)/i.test(href) && href.includes('#'))
+    .map((href) => {
+      const whole = href.startsWith('#') ? `${pageUrl.split('#')[0]}${href}` : abs(href);
+      if (!whole?.startsWith(origin)) return null;
+      const [to, ...rest] = whole.split('#');
+      const raw = rest.join('#');
+      if (!raw || raw.toLowerCase() === 'top' || raw.startsWith(':~:')) return null;
+      // A browser resolves a percent-encoded fragment against the decoded id,
+      // so `#caf%C3%A9` finds `id="café"`. Undecodable is taken as written.
+      let id = raw;
+      try { id = decodeURIComponent(raw); } catch { /* as written */ }
+      return { to, id };
+    })
+    .filter(Boolean);
+
   // Anchors paired with the words attached to them. Google reads those words as
   // a description of the destination — they are the one signal a page gets from
   // outside itself — and until now they were parsed and thrown away.
@@ -231,7 +299,7 @@ export function parseHtml(rawHtml, pageUrl) {
 
   const headings = (level) =>
     [...markup.matchAll(new RegExp(`<h${level}\\b[^>]*>([\\s\\S]*?)</h${level}>`, 'gi'))].map((m) =>
-      stripTags(m[1]),
+      decode(stripTags(m[1])),
     );
 
   // Heading levels in document order, so a skipped level is visible — read
@@ -247,7 +315,13 @@ export function parseHtml(rawHtml, pageUrl) {
   );
 
   return {
-    title: (markup.match(/<title[^>]*>([\s\S]*?)<\/title>/i) ?? [null, null])[1]?.trim(),
+    // Decoded, like every attribute value already was. A title is element text
+    // rather than an attribute, so it went through none of this and arrived as
+    // "Widgets &amp; Co" everywhere — in the report, in the CSV, in the length
+    // Google is supposed to be measuring, and in the file handed to an
+    // assistant as the site's own name for itself. Found by generating an
+    // llms.txt for a real site and reading it.
+    title: decodeText((markup.match(/<title[^>]*>([\s\S]*?)<\/title>/i) ?? [null, null])[1]),
     description: metaBy('name', 'description'),
     robots: metaBy('name', 'robots'),
     // <meta http-equiv="refresh" content="0;url=…"> — a redirect that is not
@@ -293,6 +367,8 @@ export function parseHtml(rawHtml, pageUrl) {
       .map((icon) => icon.href)
       .filter((href, i, all) => all.indexOf(href) === i),
     jsonld,
+    // The ids this page offers for anything else to link to.
+    anchorIds: [...new Set(anchorIds)],
     links: {
       internal: [...new Set(internal(anchors))],
       inMain: [...new Set(internal(mainAnchors))],
@@ -306,6 +382,8 @@ export function parseHtml(rawHtml, pageUrl) {
       // a withheld path that leads nowhere new.
       // Every internal link with the words attached to it — see above.
       anchorTexts,
+      // Links that name a place inside a page, kept whole — see above.
+      fragments: fragmentLinks,
       nofollowInternal: [
         ...new Set(
           internal(anchors.filter((t) => /(^|\s)nofollow(\s|$)/i.test(attr(t, 'rel') ?? '')))
@@ -326,11 +404,18 @@ export function parseHtml(rawHtml, pageUrl) {
 
 /** URLs from a sitemap or sitemap index. Returns {urls, sitemaps, entries}.
  *
- *  `entries` pairs each <loc> with its own <lastmod>, read from inside the
- *  <url> block so a date cannot drift onto a neighbouring URL. It is additional
- *  rather than a replacement: `urls` stays a plain list of strings, because
- *  every caller wants exactly that and changing it would ripple through
- *  discovery for no gain. */
+ *  `entries` pairs each <loc> with its own <lastmod> and its own hreflang
+ *  alternates, read from inside the <url> block so neither can drift onto a
+ *  neighbouring URL. It is additional rather than a replacement: `urls` stays a
+ *  plain list of strings, because every caller wants exactly that and changing
+ *  it would ripple through discovery for no gain.
+ *
+ *  `alternates` is the same `{ lang, href }` shape `parseHtml` returns for
+ *  `<link rel="alternate" hreflang>`, because the sitemap is the other place
+ *  Google reads hreflang from and the checks should not care which one a site
+ *  chose. A site that declares them here and not in its markup was previously
+ *  told "no page declares hreflang" — a sentence about the site that was not
+ *  true of it. */
 export function parseSitemap(xml) {
   const locs = [...xml.matchAll(/<loc>\s*([^<\s]+)\s*<\/loc>/gi)].map((m) => decode(m[1]));
   const isIndex = /<sitemapindex/i.test(xml);
@@ -340,10 +425,30 @@ export function parseSitemap(xml) {
     .map((m) => ({
       loc: decode(m[1].match(/<loc>\s*([^<\s]+)\s*<\/loc>/i)?.[1] ?? ''),
       lastmod: m[1].match(/<lastmod>\s*([^<\s]+)\s*<\/lastmod>/i)?.[1] ?? null,
+      alternates: sitemapAlternates(m[1]),
+      // An image or video extension entry (`<image:image>`, `<video:video>`, any prefix bound to them).
+      media: /<[a-z0-9]+:(image|video)\b/i.test(m[1]),
     }))
     .filter((entry) => entry.loc);
 
   return { urls: locs, sitemaps: [], entries };
+}
+
+/** The hreflang alternates declared inside one <url> block.
+ *
+ *  The prefix is whatever the file bound the XHTML namespace to — `xhtml:link`
+ *  is the convention Google documents, and a bare `<link>` is what a generator
+ *  that declared the namespace as the default emits. Matching any prefix costs
+ *  nothing here: a `<url>` block has no other kind of link in it.
+ *
+ *  `rel` is required to be `alternate` rather than assumed, and an entry with
+ *  no `hreflang` or no `href` is dropped — half a declaration is not one. */
+function sitemapAlternates(block) {
+  return [...block.matchAll(/<(?:[a-z0-9]+:)?link\b[^>]*>/gi)]
+    .map((m) => m[0])
+    .filter((tag) => (attr(tag, 'rel') ?? '').toLowerCase() === 'alternate')
+    .map((tag) => ({ lang: attr(tag, 'hreflang'), href: decode(attr(tag, 'href') ?? '') }))
+    .filter((alt) => alt.lang && alt.href);
 }
 
 /**

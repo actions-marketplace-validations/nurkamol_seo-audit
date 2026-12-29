@@ -5,19 +5,31 @@ import { attr, bodyKind, parseHtml, parseSitemap, countWords } from '../src/pars
 import { matchGlob, applyIgnores, expectationChecks, resolveSites, optionsForSite, readSecret } from '../src/config.mjs';
 import { diff, serialize, parse as parseBaseline } from '../src/baseline.mjs';
 import { pageChecks, crossPageChecks, sitemapChecks, seriesOf } from '../src/checks.mjs';
+import { adoptSitemapHreflang, discover } from '../src/audit.mjs';
 import { byCause, causeScope, sectionOf } from '../src/causes.mjs';
 import { fingerprint, similarity, cluster } from '../src/dupes.mjs';
 import { rebuild, changedSince, describe as describeSitemap } from '../src/sitemap.mjs';
 import { userAgentFor, BROWSER_NAMES, OS_NAMES, thisPlatform } from '../src/agents.mjs';
-import { markdown, html, counts, group, portfolio, portfolioRows, portfolioMarkdown, portfolioHtml, progressLine, byCategory, categoryOf } from '../src/report.mjs';
+import { terminal, markdown, html, counts, group, portfolio, portfolioRows, portfolioMarkdown, portfolioHtml, progressLine, byCategory, categoryOf } from '../src/report.mjs';
 import { psiTargets } from '../src/psi.mjs';
-import { siteChecks } from '../src/site.mjs';
+import { siteChecks, hostChecks } from '../src/site.mjs';
+import { scoreRun, ENABLED_BY } from '../src/score.mjs';
+import { readFileSync } from 'node:fs';
+import {
+  resolve as resolveDns, certificateNames, collapseFleets, rankHosts, looksLikeStaging, NXDOMAIN,
+} from '../src/dns.mjs';
 import { parseRobots, robotsVerdict } from '../src/robots.mjs';
 import { parseRedirectMap, redirectChecks } from '../src/redirects.mjs';
 import { audit } from '../src/audit.mjs';
-import { Fetcher } from '../src/http.mjs';
+import { Fetcher, blockedBy, waitFor } from '../src/http.mjs';
+import { parseSignature, signatureState, SIGNATURE_AGENT } from '../src/signature.mjs';
+import { signatureForHost } from '../src/config.mjs';
 import { startFixtureSite } from './server.mjs';
 import { askForSite, isInteractive, invocation } from '../src/prompt.mjs';
+import { plural, slowerAdvice } from '../src/text.mjs';
+import {
+  sinceWhen, keptSince, sortKept, sortAsked, rememberView, rememberedView,
+} from '../src/kept.mjs';
 
 // --- parse ----------------------------------------------------------------
 
@@ -183,7 +195,7 @@ test('parseSitemap distinguishes an index from a urlset', () => {
   assert.deepEqual(parseSitemap('<urlset><url><loc>https://a.test/</loc></url></urlset>'), {
     urls: ['https://a.test/'],
     sitemaps: [],
-    entries: [{ loc: 'https://a.test/', lastmod: null }],
+    entries: [{ loc: 'https://a.test/', lastmod: null, alternates: [], media: false }],
   });
   assert.deepEqual(
     parseSitemap('<sitemapindex><sitemap><loc>https://a.test/s.xml</loc></sitemap></sitemapindex>'),
@@ -202,9 +214,9 @@ test('lastmod stays attached to its own loc', () => {
      </urlset>`,
   );
   assert.deepEqual(entries, [
-    { loc: 'https://a.test/one/', lastmod: '2026-01-02' },
-    { loc: 'https://a.test/two/', lastmod: null },
-    { loc: 'https://a.test/three/', lastmod: '2026-03-04T10:00:00+00:00' },
+    { loc: 'https://a.test/one/', lastmod: '2026-01-02', alternates: [], media: false },
+    { loc: 'https://a.test/two/', lastmod: null, alternates: [], media: false },
+    { loc: 'https://a.test/three/', lastmod: '2026-03-04T10:00:00+00:00', alternates: [], media: false },
   ]);
 });
 
@@ -389,7 +401,7 @@ test('an expired certificate is an error, since nothing else matters then', asyn
   const [finding] = await certIds(-3);
   assert.equal(finding.id, 'tls-expired');
   assert.equal(finding.level, 'error');
-  assert.match(finding.title, /3 day\(s\) ago/);
+  assert.match(finding.title, /3 days ago/);
 });
 
 test('a certificate that cannot be read is not guessed at', async () => {
@@ -585,7 +597,7 @@ test('a truncated crawl measures no depth at all', () => {
   const found = crossPageChecks(corridor, { truncated: 12 });
   const skipped = found.find((finding) => finding.id === 'click-depth-skipped');
   assert.ok(skipped);
-  assert.match(skipped.detail, /12 page\(s\) short/);
+  assert.match(skipped.detail, /12 pages short/);
   assert.ok(!found.some((finding) => finding.id === 'deep-page'));
 });
 
@@ -950,6 +962,68 @@ const linked = (path, targets = []) => linksWith(
   `<main>${targets.map((t) => `<a href="${t}">a link</a>`).join('')}</main>`,
 );
 
+test('advice for a refused crawl is the right advice for the platform', () => {
+  // A Shopify run drops to one page a second the moment the store identifies
+  // itself. Telling somebody to lower a concurrency that is already one sent
+  // them round a loop with no end — seven places said it.
+  assert.match(slowerAdvice(null), /lower --concurrency/);
+  assert.doesNotMatch(slowerAdvice('shopify'), /--concurrency/);
+  assert.match(slowerAdvice('shopify'), /Crawler access/);
+
+  assert.match(slowerAdvice('shopify', { signed: true }), /not accepted/,
+    'a store that signed its crawl is not told to go and sign it');
+  assert.doesNotMatch(slowerAdvice('shopify', { signed: true }), /Crawler access/);
+
+  const pages = [linked('/', ['/a/']), linked('/a/'), linked('/b/')];
+  const orphanNote = (list, opts) =>
+    crossPageChecks(list, { truncated: 125, ...opts }).find((f) => f.id === 'orphan-check-skipped').detail;
+
+  // Nothing refused: no advice about refusals at all. This is the run that
+  // found it — a signed crawl, every page 200, told to go and get a signature.
+  for (const opts of [{}, { platform: 'shopify' }, { platform: 'shopify', signed: true }]) {
+    const quiet = orphanNote(pages, opts);
+    assert.doesNotMatch(quiet, /refused|--concurrency|Crawler access/, JSON.stringify(opts));
+  }
+
+  // Something refused: the advice for the platform, and whether it was signed.
+  const refused = [...pages, { url: 'https://depth.test/c/', res: { status: 429, ok: false }, doc: null }];
+  assert.match(orphanNote(refused, {}), /1 page was refused as well\. Run it again with a lower --concurrency/);
+  assert.match(orphanNote(refused, { platform: 'shopify' }), /Crawler access/);
+  assert.match(orphanNote(refused, { platform: 'shopify', signed: true }), /not accepted/);
+});
+
+test('a signature lifts a slow-down applied on suspicion, but not one a refusal earned', async () => {
+  // A store's bare domain is a redirect Shopify answers, so the unsigned
+  // slow-down began on the first response — before the signature for www was
+  // adopted — and a signed crawl went at one page a second anyway.
+  const paced = [];
+  await withFetch(
+    () => new Response('', { status: 301, headers: { location: 'https://www.store.test/', 'powered-by': 'Shopify' } }),
+    async () => {
+      const fetcher = new Fetcher({ concurrency: 6, sleep: noWait, onPace: (e) => paced.push(e) });
+      await fetcher.get('https://store.test/');
+      assert.equal(fetcher.concurrency, 1, 'unsigned so far, so slowed');
+      fetcher.sign({ origin: 'https://www.store.test', headers: parseSignature(signatureFile()).headers });
+      assert.equal(fetcher.concurrency, 6, 'the store gave its permission');
+      assert.equal(fetcher.interval, 0);
+      assert.deepEqual(paced.at(-1), { platform: 'shopify', lifted: true }, 'and the front end is told why');
+    },
+  );
+
+  let n = 0;
+  await withFetch(
+    () => (++n === 1
+      ? new Response('slow down', { status: 429, headers: { 'content-type': 'text/plain', 'powered-by': 'Shopify' } })
+      : new Response('<html></html>', { status: 200, headers: { 'content-type': 'text/html' } })),
+    async () => {
+      const fetcher = new Fetcher({ concurrency: 6, sleep: noWait });
+      await fetcher.get('https://store.test/');
+      fetcher.sign({ origin: 'https://store.test', headers: parseSignature(signatureFile()).headers });
+      assert.equal(fetcher.concurrency, 1, 'a refusal is evidence; a signature does not argue with it');
+    },
+  );
+});
+
 test('orphans are not looked for across a crawl that stopped early', () => {
   // The Shopify report that started this: 200 of 325 URLs crawled and 122
   // pages called orphans, in the same report that declined to measure click
@@ -960,7 +1034,7 @@ test('orphans are not looked for across a crawl that stopped early', () => {
   const skipped = found.find((f) => f.id === 'orphan-check-skipped');
   assert.ok(skipped);
   assert.equal(skipped.level, 'info');
-  assert.match(skipped.detail, /125 page\(s\) short/);
+  assert.match(skipped.detail, /125 pages short/);
 });
 
 test('orphans are not looked for when the pages that would prove it did not load', () => {
@@ -1009,9 +1083,12 @@ test('a 429 is waited out and retried, not reported', async () => {
     const res = await fetcher.get(`${site.origin}/about/`);
     assert.equal(res.status, 200, 'the second attempt should have been let through');
     assert.equal(fetcher.rateLimited, 1);
-    // The concurrency stays down: retrying a rate limit at the speed that
-    // caused it just spends the budget again.
-    assert.equal(fetcher.concurrency, 3);
+    // The concurrency comes down to one and stays there, and starts are spaced
+    // from then on: retrying a rate limit at the speed that caused it just
+    // spends the budget again. It used to halve, which left the requests
+    // already in flight to retry together and be refused together.
+    assert.equal(fetcher.concurrency, 1);
+    assert.ok(fetcher.interval >= 1000, 'requests are spaced after a refusal');
   } finally {
     await site.stop();
   }
@@ -1046,6 +1123,221 @@ test('Retry-After is believed where it is sent', async () => {
   } finally {
     await site.stop();
   }
+});
+
+test('Retry-After is a minimum: honoured in full, then doubled if it was not enough', () => {
+  // Shopify asks for 60 seconds. This used to cap the wait at 30, which only
+  // guaranteed being refused again; and a request made at 75 seconds can still
+  // be refused, so a refusal after a wait asks for a longer one.
+  assert.equal(waitFor('60', 1), 60);
+  assert.equal(waitFor('60', 2), 120);
+  assert.equal(waitFor('60', 4), 300, 'capped at five minutes');
+  assert.equal(waitFor('3600', 1), 300, 'an hour is asking for a different tool');
+  // Without the header the concurrency does most of the work.
+  assert.deepEqual([1, 2, 3, 5].map((n) => waitFor(null, n)), [2, 4, 8, 8]);
+});
+
+// Bot protection answering instead of the page. A Shopify store sent this tool
+// exactly this in November 2026: 403, server: cloudflare, "Access denied".
+const headersOf = (o) => new Headers(o);
+
+test('bot protection is recognised by its own evidence, and only by that', () => {
+  const denied = '<!doctype html><html><head><title>Access denied</title></head><body>x</body></html>';
+  assert.equal(blockedBy(403, headersOf({ server: 'cloudflare' }), denied), 'denied');
+  assert.equal(blockedBy(200, headersOf({ 'cf-mitigated': 'challenge' }), '<html></html>'), 'challenge',
+    "Cloudflare's documented marker counts whatever the status");
+  assert.equal(blockedBy(403, headersOf({}), '<p>Your connection needs to be verified before you can proceed</p>'),
+    'challenge', "Shopify's own interstitial");
+  assert.equal(blockedBy(503, headersOf({}), '<title>Just a moment...</title>'), 'challenge');
+  assert.equal(blockedBy(430, headersOf({}), ''), 'denied', "Shopify's Security Rejection");
+
+  // A site's own 403 is a real finding, not bot protection.
+  assert.equal(blockedBy(403, headersOf({ server: 'nginx' }), '<title>Forbidden</title>'), null);
+  assert.equal(blockedBy(403, headersOf({ server: 'cloudflare' }), '<title>Members only</title>'), null);
+  // Cloudflare puts challenge-platform scripts into ordinary pages on sites
+  // running bot detection. Reading a 200 by its body would skip real pages.
+  assert.equal(
+    blockedBy(200, headersOf({ server: 'cloudflare' }),
+      '<title>Selenite tower</title><script src="/cdn-cgi/challenge-platform/scripts/jsd/main.js"></script>'),
+    null,
+  );
+});
+
+test('a page bot protection refused is not checked, and is never a page that failed', () => {
+  const blocked = {
+    url: 'https://x.test/products/a', doc: null,
+    res: { status: 403, ok: false, blocked: 'denied', headers: new Headers() },
+  };
+  const found = pageChecks(blocked);
+  assert.deepEqual(ids(found), ['crawler-blocked']);
+  assert.equal(found[0].level, 'info');
+
+  // A genuine 403 is still reported as one.
+  const forbidden = { url: 'https://x.test/a', doc: null, res: { status: 403, ok: false, headers: new Headers() } };
+  assert.deepEqual(ids(pageChecks(forbidden)), ['page-status']);
+});
+
+// A stand-in for fetch, for the cases a fixture server cannot produce cheaply:
+// a header saying the site is Shopify, and a host that never stops refusing.
+const withFetch = async (respond, fn) => {
+  const real = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url) => { calls.push(String(url)); return respond(String(url)); };
+  try { return await fn(calls); } finally { globalThis.fetch = real; }
+};
+const noWait = async () => {};
+
+test('a Shopify store is crawled one page at a time from its first response', async () => {
+  const paced = [];
+  await withFetch(
+    () => new Response('<html></html>', { status: 200, headers: { 'content-type': 'text/html', 'powered-by': 'Shopify' } }),
+    async () => {
+      const fetcher = new Fetcher({ concurrency: 6, sleep: noWait, onPace: (e) => paced.push(e) });
+      await fetcher.get('https://store.test/');
+      assert.equal(fetcher.platform, 'shopify');
+      assert.equal(fetcher.concurrency, 1, 'six at once is refused nearly every time');
+      assert.ok(fetcher.interval >= 1000);
+      assert.deepEqual(paced, [{ platform: 'shopify' }], 'said once, so a front end can explain the pace');
+    },
+  );
+  // Anything else keeps its concurrency until it asks for less.
+  await withFetch(
+    () => new Response('<html></html>', { status: 200, headers: { 'content-type': 'text/html' } }),
+    async () => {
+      const fetcher = new Fetcher({ concurrency: 6, sleep: noWait });
+      await fetcher.get('https://plain.test/');
+      assert.equal(fetcher.platform, null);
+      assert.equal(fetcher.concurrency, 6);
+    },
+  );
+});
+
+test('a host that keeps refusing is given up on, so the run ends instead of timing out', async () => {
+  const waits = [];
+  await withFetch(
+    () => new Response('local_rate_limited', { status: 429, headers: { 'content-type': 'text/plain', 'retry-after': '60' } }),
+    async (calls) => {
+      const fetcher = new Fetcher({ sleep: noWait, onWait: (e) => waits.push(e.seconds) });
+      const first = await fetcher.get('https://store.test/products/a');
+      assert.equal(first.status, 429);
+      assert.deepEqual(waits, [60, 120, 240, 300], 'each wait honoured, then doubled, then capped');
+      assert.equal(calls.length, 4);
+
+      // Every page after that answers for itself, without a request and
+      // without another five minutes of waiting.
+      const next = await fetcher.get('https://store.test/products/b');
+      assert.equal(next.gaveUp, true);
+      assert.equal(calls.length, 4, 'the host was not asked again');
+      const found = pageChecks({ url: next.url, res: next, doc: null });
+      assert.deepEqual(ids(found), ['rate-limited']);
+      assert.match(found[0].detail, /stopped asking/);
+
+      // Another host is not punished for this one.
+      assert.equal(fetcher.givenUp.has('elsewhere.test'), false);
+    },
+  );
+});
+
+test('one real answer between refusals resets the count', async () => {
+  let n = 0;
+  await withFetch(
+    () => (++n % 2
+      ? new Response('slow down', { status: 429, headers: { 'content-type': 'text/plain' } })
+      : new Response('<html></html>', { status: 200, headers: { 'content-type': 'text/html' } })),
+    async () => {
+      const fetcher = new Fetcher({ sleep: noWait });
+      for (const p of ['a', 'b', 'c', 'd', 'e']) {
+        const res = await fetcher.get(`https://x.test/${p}`);
+        assert.equal(res.status, 200, `${p} got through on its second try`);
+      }
+      assert.equal(fetcher.givenUp.size, 0, 'a host that keeps answering is never given up on');
+    },
+  );
+});
+
+// --- crawler signatures ----------------------------------------------------
+// The store owner's own permission for a crawl: two values copied from the
+// Shopify admin, sent unchanged for up to three months. A credential, so the
+// tests that matter most here are about where it does *not* go.
+
+const inDays = (d) => Math.floor(Date.now() / 1000) + d * 86400;
+const signatureFile = (expires = inDays(30)) =>
+  '# Maison — crawler access, made 2026-11-15\n' +
+  `Signature-Input: sig1=("@authority" "signature-agent");created=${inDays(-1)};expires=${expires};keyid="k1";alg="ed25519";tag="web-bot-auth"\n` +
+  'Signature: sig1=:c2VjcmV0LXNpZ25hdHVyZS12YWx1ZQ==:\n';
+
+test('a signature file is read as the admin gives it, and its expiry is known', () => {
+  const sig = parseSignature(signatureFile());
+  assert.match(sig.headers['Signature-Input'], /^sig1=\(/);
+  assert.equal(sig.headers.Signature, 'sig1=:c2VjcmV0LXNpZ25hdHVyZS12YWx1ZQ==:');
+  assert.equal(sig.headers['Signature-Agent'], SIGNATURE_AGENT, 'the fixed third header is supplied');
+  assert.equal(SIGNATURE_AGENT, '"https://shopify.com"', 'quotes included, as Shopify documents it');
+  const state = signatureState(sig);
+  assert.equal(state.expired, false);
+  assert.ok(state.days >= 29 && state.days <= 30);
+
+  assert.equal(signatureState(parseSignature(signatureFile(inDays(-2)))).expired, true);
+});
+
+test('a signature that was copied wrong is refused with a sentence, never sent half-made', () => {
+  assert.throws(() => parseSignature('Signature: sig1=:YQ==:\n'), /no Signature-Input/);
+  assert.throws(() => parseSignature('Signature-Input: sig1=("@authority")\n'), /no Signature/);
+  assert.throws(() => parseSignature('Cookie: session=1\nSignature: sig1=:YQ==:\n'), /not a line this file can hold/,
+    'only the three signature headers — this is not a way to send arbitrary headers');
+  assert.throws(() => parseSignature('Signature-Input: (cut off\nSignature: sig1=:YQ==:\n'), /copied whole/);
+  assert.throws(() => parseSignature('Signature-Input: sig1=("@authority")\nSignature: sig1=:YQ=\n'), /copied whole/);
+});
+
+test('a host with no signature file has none, and a broken one says which file', () => {
+  const missing = () => { throw new Error('ENOENT'); };
+  assert.equal(signatureForHost('www.store.test', missing), null);
+  const broken = signatureForHost('www.store.test', () => 'Signature: nope');
+  assert.match(broken.error, /signatures\/www\.store\.test\.txt/);
+  const good = signatureForHost('www.store.test', () => signatureFile());
+  assert.ok(good.headers.Signature);
+});
+
+test('a signature is sent to the store it was made for and to nothing else', async () => {
+  const seen = [];
+  const real = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    seen.push({ url: String(url), headers: init.headers });
+    return new Response('<html></html>', { status: 200, headers: { 'content-type': 'text/html' } });
+  };
+  try {
+    const fetcher = new Fetcher({ sleep: async () => {} });
+    fetcher.sign({ origin: 'https://www.store.test', headers: parseSignature(signatureFile()).headers });
+    await fetcher.get('https://www.store.test/products/a');
+    await fetcher.get('https://store.test/');                 // the bare domain is another origin
+    await fetcher.get('https://cdn.shopify.test/image.jpg');  // so is everything it links to
+    await fetcher.get('http://www.store.test/');              // and so is the same host over http
+
+    const signed = seen.filter((r) => r.headers.Signature);
+    assert.deepEqual(signed.map((r) => r.url), ['https://www.store.test/products/a']);
+    assert.equal(signed[0].headers['Signature-Agent'], '"https://shopify.com"');
+    assert.ok(seen.every((r) => r.headers['User-Agent'].startsWith('seo-audit')),
+      'the crawler still says what it is — a signature is permission, not a disguise');
+
+    fetcher.sign(null);
+    await fetcher.get('https://www.store.test/products/b');
+    assert.equal(seen.at(-1).headers.Signature, undefined, 'and it can be withdrawn');
+  } finally {
+    globalThis.fetch = real;
+  }
+});
+
+test('a signed Shopify crawl is not slowed down before anything is refused', async () => {
+  await withFetch(
+    () => new Response('<html></html>', { status: 200, headers: { 'content-type': 'text/html', 'powered-by': 'Shopify' } }),
+    async () => {
+      const fetcher = new Fetcher({ concurrency: 4, sleep: noWait });
+      fetcher.sign({ origin: 'https://store.test', headers: parseSignature(signatureFile()).headers });
+      await fetcher.get('https://store.test/');
+      assert.equal(fetcher.platform, 'shopify');
+      assert.equal(fetcher.concurrency, 4, 'Shopify gives signed crawls higher limits');
+      assert.equal(fetcher.interval, 0);
+    },
+  );
 });
 
 // --- pagination -----------------------------------------------------------
@@ -1220,7 +1512,7 @@ test('a destination linked with no words at all is reported once, not once per p
   );
   const found = crossPageChecks(pages).filter((finding) => finding.id === 'link-no-text');
   assert.equal(found.length, 1, 'one destination, one finding');
-  assert.match(found[0].detail, /3 page\(s\)/);
+  assert.match(found[0].detail, /3 pages/);
   assert.match(found[0].detail, /https:\/\/x\.test\/contact/);
 });
 
@@ -1670,13 +1962,14 @@ test('every report format leads with the same causes', () => {
 test('every check the tool can emit has a category', async () => {
   // The guard that keeps this from drifting: a new check with no category would
   // silently land in "Other" and the grouping would quietly stop being useful.
-  const { readdirSync, readFileSync } = await import('node:fs');
-  const ids = new Set();
-  for (const file of readdirSync('src').filter((f) => f.endsWith('.mjs'))) {
-    const src = readFileSync(`src/${file}`, 'utf8');
-    for (const m of src.matchAll(/f\('(?:error|warn|info)',\s*'([a-z0-9-]+)'/g)) ids.add(m[1]);
-    for (const m of src.matchAll(/id:\s*'([a-z0-9-]+)'/g)) ids.add(m[1]);
-  }
+  //
+  // Asked of `emittedLevels()` rather than by matching every `id:` in `src/`.
+  // The broad match read `{ id: 'html' }` in the export list as seven checks
+  // and demanded categories for them — a scanner that cannot tell a finding
+  // from a file format. This one only counts an id that carries a level, which
+  // is what makes it a finding.
+  const { emittedLevels } = await import('../scripts/check-levels.mjs');
+  const ids = new Set(emittedLevels().keys());
   assert.ok(ids.size > 60, `expected to find the checks, found ${ids.size}`);
   const uncategorised = [...ids].filter((id) => categoryOf(id) === 'Other').sort();
   assert.deepEqual(uncategorised, [], `these checks need a category in report.mjs: ${uncategorised}`);
@@ -2651,6 +2944,159 @@ test('a baseline round-trips through serialize and parse', () => {
   assert.deepEqual(restored.findings, findings);
 });
 
+test('a kept-runs list can be ordered by any of its columns', () => {
+  const rows = [
+    { id: 'a', host: 'b.test', finishedAt: '2026-01-01T00:00:00Z', pages: 5, causes: 2, score: 90 },
+    { id: 'b', host: 'a.test', finishedAt: '2026-06-01T00:00:00Z', pages: 50, causes: 9, score: 70 },
+    { id: 'c', host: 'c.test', finishedAt: '2026-03-01T00:00:00Z', pages: 1, causes: 1 },
+  ];
+  const ids = (sort, dir) => sortKept(rows, sort, dir).map((r) => r.id).join('');
+
+  assert.equal(ids('score', 'desc'), 'abc', 'a run with no score sorts below one with any score');
+  assert.equal(ids('site', 'asc'), 'bac');
+  assert.equal(ids('pages', 'desc'), 'bac');
+  assert.equal(ids('when', 'desc'), 'bca');
+  assert.equal(ids('nonsense', 'desc'), 'bca', 'an unknown column falls back to newest first');
+
+  // The array handed in is the store's own list. Sorting it in place would
+  // reorder a list somebody else is holding.
+  assert.deepEqual(rows.map((r) => r.id), ['a', 'b', 'c']);
+});
+
+test('a column name from a URL or a cookie is one that exists, or it is refused', () => {
+  assert.deepEqual(sortAsked('score', 'asc'), { sort: 'score', dir: 'asc' });
+  assert.deepEqual(sortAsked('nope', 'sideways'), { sort: 'when', dir: 'desc' });
+  // Each column opens the way it is most useful: dates and numbers largest
+  // first, a name from the top.
+  assert.equal(sortAsked('site', undefined).dir, 'asc');
+  assert.equal(sortAsked('pages', undefined).dir, 'desc');
+});
+
+test('a remembered view survives a round trip, and junk in the cookie does not', () => {
+  const cookie = rememberView({ since: '2026-08-01', sort: 'score', dir: 'asc' }).split(';')[0];
+  assert.deepEqual(rememberedView(cookie), { since: '2026-08-01', sort: 'score', dir: 'asc' });
+
+  // A cookie is a URL somebody kept, and it may have been edited since.
+  assert.deepEqual(
+    rememberedView('seo_audit_view=' + encodeURIComponent('sort=../../etc&since=nonsense')),
+    { sort: 'when', dir: 'desc' },
+    'an unreadable date and an unknown column are both dropped',
+  );
+  assert.deepEqual(rememberedView(''), {}, 'no cookie is not a view');
+  assert.deepEqual(rememberedView('other=1; seo_audit_view=' +
+    encodeURIComponent('sort=pages&dir=asc')), { sort: 'pages', dir: 'asc' },
+    'and it is found among other cookies');
+});
+
+test('a date the library filter cannot read is refused, not ignored', () => {
+  // Listing every run when somebody asked for one week looks like an answer,
+  // which is the worst way to be wrong.
+  assert.equal(sinceWhen('').at, null, 'no date asked means no filter');
+  assert.equal(sinceWhen(null).at, null);
+  assert.ok(sinceWhen('nonsense').error, 'a date it cannot read says so');
+  assert.ok(sinceWhen('2026-13-45').error, 'including one that looks like a date');
+  assert.equal(sinceWhen('2026-08-01').at, Date.parse('2026-08-01T00:00:00Z'),
+    'a bare date is midnight UTC, so that whole day is included');
+});
+
+test('a kept run with no readable date survives a filter', () => {
+  // An index written by an older version should not quietly vanish from a
+  // filtered list. Dropping it would be indistinguishable from it never having
+  // existed, and the run is still on disk.
+  const rows = [
+    { site: 'a', finishedAt: '2026-08-29T10:00:00Z' },
+    { site: 'b', finishedAt: '2026-01-01T10:00:00Z' },
+    { site: 'c', finishedAt: undefined },
+  ];
+  const kept = keptSince(rows, sinceWhen('2026-06-01').at);
+
+  assert.deepEqual(kept.map((r) => r.site), ['a', 'c']);
+  assert.equal(keptSince(rows, null).length, 3, 'no date keeps everything');
+});
+
+test('one of a thing is singular, and none of it is plural', () => {
+  // "1 image(s) without width/height" was the most repeated finding title in a
+  // real report. Zero is plural in English — "0 images" — which is the case
+  // that gets written wrong when somebody reaches for `n > 1`.
+  assert.equal(plural(1, 'image'), '1 image');
+  assert.equal(plural(2, 'image'), '2 images');
+  assert.equal(plural(0, 'image'), '0 images');
+  assert.equal(plural(1, 'URL'), '1 URL');
+  assert.equal(plural(3, 'decorative image'), '3 decorative images');
+  // The escape hatch, for the first plural here that is not regular.
+  assert.equal(plural(1, 'entry', 'entries'), '1 entry');
+  assert.equal(plural(4, 'entry', 'entries'), '4 entries');
+});
+
+test('a scope sentence counts one link as one link', () => {
+  // "1 links in" shipped for as long as reach has been reported, and no test
+  // caught it because every fixture happened to have more than one. Found by
+  // reading a real report, which is how everything here gets found.
+  const one = {
+    id: 'x', title: 'X', level: 'warn', section: '/',
+    pages: ['https://x.test/a', 'https://x.test/b'],
+    findings: [], count: 2, inlinks: 1, depth: null, impressions: null, position: null,
+  };
+  assert.match(causeScope(one, 10), /1 link in/);
+  assert.doesNotMatch(causeScope(one, 10), /1 links in/);
+  assert.match(causeScope({ ...one, inlinks: 2 }, 10), /2 links in/);
+});
+
+test('a check on every page is one thing to change, not one per section', () => {
+  // gohugo.io produced 200 things to change and 104 of them came from four
+  // checks that each applied to all 150 pages — `canonical-missing` arrived as
+  // twenty-six separate pieces of work, one per URL prefix. Splitting a
+  // site-wide fact by section makes the reader do the arithmetic that tells
+  // them it was site-wide.
+  const page = (n) => `https://x.test/${n < 3 ? '' : `s${n}/`}p${n}`;
+  const findings = Array.from({ length: 6 }, (_, i) => ({
+    level: 'warn', id: 'canonical-missing', title: 'No canonical link', detail: 'D', url: page(i),
+  }));
+
+  const split = byCause(findings);                 // no page count: nothing to compare against
+  const whole = byCause(findings, 6);
+
+  assert.ok(split.length > 1, 'these pages really are under different sections');
+  assert.equal(whole.length, 1, 'one check on every page is one piece of work');
+  assert.equal(whole[0].everywhere, true);
+  assert.match(causeScope(whole[0], 6), /every page crawled \(6\)/);
+});
+
+test('a check on all but one page is still reported by section', () => {
+  // The half that matters. "Every page" has to be true when it is said, so the
+  // rule is exactly every page and never nearly — on 5 of 6 this must behave
+  // exactly as it always did.
+  const page = (n) => `https://x.test/${n < 3 ? '' : `s${n}/`}p${n}`;
+  const findings = Array.from({ length: 5 }, (_, i) => ({
+    level: 'warn', id: 'canonical-missing', title: 'No canonical link', detail: 'D', url: page(i),
+  }));
+
+  const causes = byCause(findings, 6);
+
+  assert.ok(causes.length > 1, 'five of six pages is a section problem, not a site-wide one');
+  assert.ok(causes.every((c) => !c.everywhere), 'nothing may claim to be on every page');
+  for (const cause of causes) {
+    assert.doesNotMatch(causeScope(cause, 6), /every page/);
+  }
+});
+
+test('two different checks on every page stay two things to change', () => {
+  // Collapsing is per check. Two site-wide problems are two pieces of work, and
+  // merging them would be the opposite failure: a report that hides work.
+  const findings = [
+    { level: 'warn', id: 'a', title: 'A', detail: 'D', url: 'https://x.test/one' },
+    { level: 'warn', id: 'a', title: 'A', detail: 'D', url: 'https://x.test/s/two' },
+    { level: 'warn', id: 'b', title: 'B', detail: 'D', url: 'https://x.test/one' },
+    { level: 'warn', id: 'b', title: 'B', detail: 'D', url: 'https://x.test/s/two' },
+  ];
+
+  const causes = byCause(findings, 2);
+
+  assert.equal(causes.length, 2);
+  assert.deepEqual(causes.map((c) => c.id).sort(), ['a', 'b']);
+  assert.ok(causes.every((c) => c.everywhere));
+});
+
 test('a report carries the grouping and a baseline does not', () => {
   // The CLI wrote findings and the Worker wrote findings *and* causes, so a
   // machine reading `--json` got a different document from one reading the
@@ -2666,10 +3112,13 @@ test('a report carries the grouping and a baseline does not', () => {
   assert.equal(report.causes.length, 1, 'two findings of one check under one section are one cause');
   assert.deepEqual(
     Object.keys(report.causes[0]).sort(),
-    ['area', 'count', 'id', 'level', 'pages', 'scope', 'section', 'title'],
+    // `everywhere` is here because this check is on both of the two pages
+    // crawled — see the site-wide test below. It is omitted, not false, when a
+    // cause is not on everything.
+    ['area', 'count', 'everywhere', 'id', 'level', 'pages', 'scope', 'section', 'title'],
     'the same shape the Worker sends, because it is the same function',
   );
-  assert.equal(report.causes[0].scope, causeScope(byCause(findings)[0], meta.pages));
+  assert.equal(report.causes[0].scope, causeScope(byCause(findings, meta.pages)[0], meta.pages));
 
   // A baseline is committed and diffed, and grouping moves whenever page counts
   // do — which is the churn the baseline shape exists to avoid.
@@ -2799,7 +3248,7 @@ test('a rebuilt sitemap refuses rather than quietly dropping real pages', () => 
   // would take every unread page out of the site's sitemap.
   const cut = rebuild(pages, [], { truncated: 185 });
   assert.equal(cut.xml, null);
-  assert.match(cut.refused, /185 URL\(s\) unread/);
+  assert.match(cut.refused, /185 URLs unread/);
   assert.match(cut.refused, /--limit 186/, 'and says which run would work');
 
   // A page nobody could read is a page nobody can place.
@@ -3638,4 +4087,1743 @@ test('search-console counts impressions on the crawled pages, not the property',
 
   // And the traffic is attached to the findings that have it, and only those.
   assert.deepEqual(findings.map((f) => f.traffic?.impressions ?? null), [13, 13, null]);
+});
+
+// --- score ----------------------------------------------------------------
+// The score is the one number in this tool that is a judgement rather than a
+// measurement, so the tests are about keeping the judgement honest: that its
+// weights still match the levels the checks are actually written at, that a
+// check nobody could have run is never counted as passed, and that what it
+// says a fix is worth is what the next run actually pays out.
+
+test('every scored check is weighted at the level it is actually emitted at', async () => {
+  const { CHECKLIST, NOT_SCORED } = await import('../src/score.mjs');
+  const { emittedLevels } = await import('../scripts/check-levels.mjs');
+  const emitted = emittedLevels();
+
+  const worstOf = (levels) =>
+    levels.has('error') ? 'error' : levels.has('warn') ? 'warn' : 'info';
+
+  for (const [id, levels] of emitted) {
+    const worst = worstOf(levels);
+    if (worst === 'info') {
+      assert.ok(!CHECKLIST[id], `${id} only ever fires as a note, so it must not be scored`);
+      continue;
+    }
+    if (NOT_SCORED[id]) {
+      assert.ok(!CHECKLIST[id], `${id} cannot be both scored and excluded`);
+      assert.ok(NOT_SCORED[id].length > 20, `${id} needs a reason, not a shrug`);
+      continue;
+    }
+    assert.ok(
+      CHECKLIST[id],
+      `${id} fires at ${worst} and is neither in the checklist nor in NOT_SCORED`,
+    );
+    assert.equal(
+      CHECKLIST[id].worst,
+      worst,
+      `${id} is emitted at ${worst} and the checklist says ${CHECKLIST[id].worst}`,
+    );
+  }
+});
+
+// The other direction. A check that was renamed or deleted leaves an entry
+// behind that can never fire, and it would sit in "passing" for ever — a claim
+// the tool cannot back up. Ids built by template are exempt: `header-${name}`
+// and `psi-${metric}` are not literals the reader can see.
+test('the checklist has no entry for a check that no longer exists', async () => {
+  const { CHECKLIST } = await import('../src/score.mjs');
+  const { emittedLevels } = await import('../scripts/check-levels.mjs');
+  const emitted = emittedLevels();
+  const templated = /^(header-|psi-|og-(title|description|image)-missing$|redirect-)/;
+
+  for (const id of Object.keys(CHECKLIST)) {
+    if (templated.test(id)) continue;
+    assert.ok(emitted.has(id), `${id} is in the checklist and nothing in src/ emits it`);
+  }
+});
+
+test('every scored check has an area, a pass line and a scope', async () => {
+  const { checklist } = await import('../src/score.mjs');
+  for (const check of checklist()) {
+    assert.notEqual(check.area, 'Other', `${check.id} has no area in src/areas.mjs`);
+    assert.ok(check.pass?.length > 8, `${check.id} needs a sentence for when it passes`);
+    assert.ok(['page', 'site'].includes(check.scope), `${check.id} has scope ${check.scope}`);
+  }
+});
+
+test('a clean run scores 100 and lists what it passed', async () => {
+  const { scoreRun } = await import('../src/score.mjs');
+  const score = scoreRun([], { pages: 10, applicable: { images: true } });
+  assert.equal(score.score, 100);
+  assert.equal(score.grade, 'A');
+  assert.equal(score.lost, 0);
+  assert.equal(score.failed.length, 0);
+  assert.ok(score.passed.some((c) => c.id === 'img-alt'), 'the alt check applied and passed');
+});
+
+// The half that matters. A site with no images has not passed the alt-text
+// check, and a run without --psi has not passed the performance ones — counting
+// either as a pass hands out a hundred points for doing less.
+test('a check that could not run is skipped, not counted as passed', async () => {
+  const { scoreRun } = await import('../src/score.mjs');
+  const score = scoreRun([], { pages: 10, applicable: {} });
+  assert.ok(!score.passed.some((c) => c.id === 'img-alt'), 'no images, so nothing passed');
+  const skipped = score.skipped.find((c) => c.id === 'img-alt');
+  assert.ok(skipped, 'and it is named as skipped');
+  assert.match(skipped.why, /image/);
+  // Still 100: a check that cannot apply cannot cost anything either.
+  assert.equal(score.score, 100);
+});
+
+test('a site-wide error costs its whole weight and a one-page one costs a share', async () => {
+  const { scoreRun, WEIGHT } = await import('../src/score.mjs');
+
+  const everywhere = scoreRun(
+    Array.from({ length: 10 }, (_, i) => ({
+      level: 'error', id: 'h1-missing', url: `https://x.test/${i}`,
+    })),
+    { pages: 10, applicable: {} },
+  );
+  assert.equal(everywhere.score, 100 - WEIGHT.error);
+  assert.equal(everywhere.failed[0].cost, WEIGHT.error);
+
+  const once = scoreRun([{ level: 'error', id: 'h1-missing', url: 'https://x.test/a' }], {
+    pages: 10,
+    applicable: {},
+  });
+  assert.equal(once.failed[0].cost, WEIGHT.error / 10);
+  assert.equal(once.score, 100 - Math.round(WEIGHT.error / 10));
+});
+
+// One page tripping a check nine times is one page failing it, not nine. Left
+// uncounted this way, a page with nine images and no alt text would take a
+// forty-page site below zero on its own.
+test('a page that trips a check several times counts once', async () => {
+  const { scoreRun, WEIGHT } = await import('../src/score.mjs');
+  const nine = Array.from({ length: 9 }, () => ({
+    level: 'error', id: 'img-alt', url: 'https://x.test/a',
+  }));
+  const score = scoreRun(nine, { pages: 10, applicable: { images: true } });
+  assert.equal(score.failed[0].pages, 1);
+  assert.equal(score.failed[0].cost, WEIGHT.error / 10);
+});
+
+test('notes cost nothing', async () => {
+  const { scoreRun } = await import('../src/score.mjs');
+  const score = scoreRun(
+    [{ level: 'info', id: 'llms-missing', url: 'https://x.test/' },
+     { level: 'info', id: 'img-srcset', url: 'https://x.test/a' }],
+    { pages: 4, applicable: { images: true } },
+  );
+  assert.equal(score.score, 100);
+  assert.equal(score.failed.length, 0);
+});
+
+// What "clear the errors and it is N" promises has to be what the next run
+// pays out, or it is a number that reads like a forecast and behaves like one.
+test('the errors-fixed score is what a run with the errors gone actually scores', async () => {
+  const { scoreRun } = await import('../src/score.mjs');
+  const findings = [
+    { level: 'error', id: 'h1-missing', url: 'https://x.test/a' },
+    { level: 'error', id: 'h1-missing', url: 'https://x.test/b' },
+    { level: 'warn', id: 'desc-missing', url: 'https://x.test/a' },
+  ];
+  const now = scoreRun(findings, { pages: 4, applicable: {} });
+  const fixed = scoreRun(findings.filter((f) => f.level !== 'error'), { pages: 4, applicable: {} });
+  assert.equal(now.ifErrorsFixed, fixed.score);
+  assert.ok(now.score < fixed.score);
+});
+
+test('a run that never got a page says so instead of scoring zero', async () => {
+  const { scoreRun } = await import('../src/score.mjs');
+  const dead = scoreRun([{ level: 'error', id: 'unreachable', url: 'https://x.test/' }], { pages: 0 });
+  assert.equal(dead.score, null);
+  assert.match(dead.why, /nothing to score/);
+});
+
+test('the score is floored at zero rather than going negative', async () => {
+  const { scoreRun } = await import('../src/score.mjs');
+  const everything = ['h1-missing', 'title-missing', 'viewport-missing', 'noindex',
+    'x-robots-noindex', 'canonical-multiple', 'canonical-dead', 'mixed-content',
+    'page-status', 'canonical-noindex'].map((id) => ({ level: 'error', id, url: 'https://x.test/a' }));
+  const score = scoreRun(everything, { pages: 1, applicable: { https: true } });
+  assert.equal(score.score, 0);
+  assert.equal(score.grade, 'F');
+});
+
+// --- score, end to end ----------------------------------------------------
+
+test('a real run carries a score, and the report shows it', async () => {
+  const site = await startFixtureSite();
+  try {
+    const { findings, meta, score } = await audit(site.origin, { limit: 30 });
+    assert.ok(score.score >= 0 && score.score <= 100, `score was ${score.score}`);
+    assert.ok(score.checks.passed > 0, 'something passed');
+
+    // What the run was in a position to check travels with it, so a client
+    // reading the JSON knows what the score did and did not look at.
+    assert.equal(typeof meta.applicable, 'object');
+    assert.equal(meta.applicable.psi, false);
+
+    const md = markdown(findings, meta, { score });
+    assert.match(md, new RegExp(`## Score: ${score.score}/100`));
+    assert.match(md, /## Passing — \d+ checks/);
+    assert.match(md, /## Not checked/);
+
+    const page = html(findings, meta, { score });
+    assert.match(page, /class="score/);
+    assert.match(page, /Score \d+ out of 100/);
+    assert.match(page, /id="passing"/);
+
+    // And a report rendered with no score is still a report, because the
+    // Worker's /export route is handed whatever a client kept.
+    assert.doesNotThrow(() => html(findings, meta));
+    assert.doesNotThrow(() => markdown(findings, meta));
+  } finally {
+    await site.stop();
+  }
+});
+
+// --- comparing two deployments --------------------------------------------
+// `--against` has documented "hosts are ignored" since it shipped and passed an
+// option `diff()` never read, so comparing a rebuild with the site it replaces
+// reported every finding as both fixed and added. The Mac app could not offer
+// it at all, for the same reason underneath.
+
+test('two runs of different hosts are compared by path, not by URL', () => {
+  const previous = {
+    meta: { origin: 'https://example.com', date: '2026-01-01' },
+    findings: [
+      { level: 'error', id: 'h1-missing', title: 'No h1', url: 'https://example.com/about/' },
+      { level: 'warn', id: 'desc-missing', title: 'No description', url: 'https://example.com/gone/' },
+    ],
+  };
+  const current = [
+    // The same fault on the same page of the rebuild — not news.
+    { level: 'error', id: 'h1-missing', title: 'No h1', url: 'https://new.example.com/about' },
+    // And one the rebuild introduced.
+    { level: 'error', id: 'title-missing', title: 'No title', url: 'https://new.example.com/about' },
+  ];
+
+  const d = diff(previous, current, { currentMeta: { origin: 'https://new.example.com' } });
+  assert.equal(d.crossSite, true);
+  assert.deepEqual(d.added.map((f) => f.id), ['title-missing']);
+  assert.deepEqual(d.fixed.map((f) => f.id), ['desc-missing']);
+  assert.equal(d.unchanged, 1);
+});
+
+test('two runs of the same host are still compared by whole URL', () => {
+  const previous = {
+    meta: { origin: 'https://example.com', date: '2026-01-01' },
+    findings: [{ level: 'error', id: 'h1-missing', title: 'No h1', url: 'https://example.com/a/' }],
+  };
+  // Same check, different page. On one host those are two different problems
+  // and collapsing them would hide a regression.
+  const d = diff(previous, [{ level: 'error', id: 'h1-missing', title: 'No h1', url: 'https://example.com/b/' }], {
+    currentMeta: { origin: 'https://example.com' },
+  });
+  assert.equal(d.crossSite, false);
+  assert.equal(d.added.length, 1);
+  assert.equal(d.fixed.length, 1);
+});
+
+test('a trailing slash is not a difference between two deployments', () => {
+  const previous = {
+    meta: { origin: 'https://old.test' },
+    findings: [{ level: 'warn', id: 'thin-content', title: 'Thin', url: 'https://old.test/blog/post' }],
+  };
+  const d = diff(previous, [{ level: 'warn', id: 'thin-content', title: 'Thin', url: 'https://new.test/blog/post/' }], {
+    currentMeta: { origin: 'https://new.test' },
+  });
+  assert.equal(d.added.length, 0);
+  assert.equal(d.fixed.length, 0);
+});
+
+// A query string is not a trailing slash: /search?q=a and /search?q=b are two
+// pages on any host.
+test('the query survives a cross-site comparison', () => {
+  const previous = {
+    meta: { origin: 'https://old.test' },
+    findings: [{ level: 'warn', id: 'thin-content', title: 'Thin', url: 'https://old.test/s?q=a' }],
+  };
+  const d = diff(previous, [{ level: 'warn', id: 'thin-content', title: 'Thin', url: 'https://new.test/s?q=b' }], {
+    currentMeta: { origin: 'https://new.test' },
+  });
+  assert.equal(d.added.length, 1);
+  assert.equal(d.fixed.length, 1);
+});
+
+// Found only because somebody asked whether the exports had been updated: the
+// score reached the terminal and the HTML and stopped there. The CSV had no
+// column for it, the portfolio table had no column for it, and the macOS
+// window re-encoded the report from its own models on the way to `/render`,
+// which dropped every field the Swift side had not been taught about — so an
+// HTML report exported from the window lost the score panel the window itself
+// was showing. One test per writer, so the next field to travel with a report
+// cannot go missing in four places quietly.
+test('every writer carries the score, or says nothing about it at all', async () => {
+  const { csv: csvOf, portfolio: portfolioOf, portfolioMarkdown: portfolioMd, portfolioHtml: portfolioPage } =
+    await import('../src/report.mjs');
+  const { scoreRun } = await import('../src/score.mjs');
+
+  const findings = [{ level: 'error', id: 'h1-missing', title: 'No h1', detail: 'none', url: 'https://x.test/a' }];
+  const meta = { origin: 'https://x.test', pages: 4, date: '2026-01-01' };
+  const score = scoreRun(findings, { pages: 4, applicable: {} });
+
+  // CSV: a points column, and the rest of the checklist as rows, so the file
+  // answers "what was checked" and not only "what was wrong".
+  const sheet = csvOf(findings, meta, { score });
+  const header = sheet.split('\r\n')[0].split(',').map((c) => c.replace(/^\uFEFF?"|"$/g, ''));
+  // Appended, not inserted: every column that existed before keeps its index,
+  // so a script reading by position is not quietly broken by a new feature.
+  assert.equal(header.at(-1), 'points');
+  assert.equal(header.indexOf('detail'), 10);
+  assert.equal(header.indexOf('inlinks'), 6);
+  assert.match(sheet, /"pass","h1-multiple"/);
+  assert.match(sheet, /"not-checked",/);
+  // And with no score it is exactly the findings file it has always been.
+  const plain = csvOf(findings, meta);
+  assert.equal(plain.split('\r\n').filter(Boolean).length, 2);
+
+  // Portfolio: one column, since "which of my twenty sites is worst" is the
+  // only question a portfolio exists to answer.
+  const runs = [
+    { findings, meta, score },
+    { findings: [], meta: { ...meta, origin: 'https://y.test' }, score: scoreRun([], { pages: 4, applicable: {} }) },
+  ];
+  assert.match(portfolioOf(runs), /SCORE/);
+  assert.match(portfolioMd(runs), /\| Site \| Score \|/);
+  assert.match(portfolioPage(runs), /<th class="n">Score<\/th>/);
+
+  // The worst site is the row you act on, so it is the first one.
+  const { portfolioRows: rowsOf } = await import('../src/report.mjs');
+  assert.equal(rowsOf(runs)[0].host, 'x.test');
+
+  // A run that never answered sorts on its tallies and prints a dash, never a
+  // zero — it has not scored nothing, it has not been scored.
+  const dead = { findings: [], meta: { ...meta, origin: 'https://z.test', pages: 0 }, score: { score: null } };
+  assert.match(portfolioOf([...runs, dead]), /—/);
+});
+
+// --- AI crawlers ----------------------------------------------------------
+// The one check in this tool whose subject is a decision rather than a fault.
+// A publisher who does not want their work in a training set and says so in
+// robots.txt has done the right thing correctly, so this is a note, phrased as
+// a fact — and the tests below are mostly about it staying that way.
+
+test('AI access is read from robots.txt, per agent, the way Google reads it', async () => {
+  const { aiAccess } = await import('../src/agents-ai.mjs');
+  const groups = parseRobots(`
+User-agent: *
+Disallow: /private
+
+User-agent: GPTBot
+Disallow: /
+
+User-agent: PerplexityBot
+Disallow: /
+Allow: /blog/
+`);
+  const at = (path) => Object.fromEntries(
+    aiAccess(groups, robotsVerdict, path).map((row) => [row.agent.token, row]),
+  );
+
+  const root = at('/');
+  assert.equal(root.gptbot.allowed, false);
+  assert.equal(root.gptbot.explicit, true, 'GPTBot is named, so this is a decision');
+  // Not named anywhere, and the only `*` rule is about /private — so it is in.
+  assert.equal(root.claudebot.allowed, true);
+  assert.equal(root.claudebot.explicit, false);
+
+  // A longer Allow beats a Disallow, which is the rule this project already
+  // implements once and must not implement a second time here.
+  assert.equal(at('/blog/post')['perplexitybot'].allowed, true);
+  assert.equal(root.perplexitybot.allowed, false);
+});
+
+// The distinction that matters, and the one everybody gets wrong: blocking a
+// training crawler costs nothing today, blocking an answering one removes the
+// site from answers now.
+test('blocking is described by what it costs, and by whether anybody chose it', async () => {
+  const { aiAccess, describeAccess } = await import('../src/agents-ai.mjs');
+
+  const chosen = describeAccess(aiAccess(parseRobots('User-agent: GPTBot\nDisallow: /'), robotsVerdict));
+  assert.equal(chosen.blocked.length, 1);
+  assert.equal(chosen.training.length, 1);
+  assert.equal(chosen.answering.length, 0);
+  assert.match(chosen.detail, /changes nothing about whether the site can be cited today/);
+  assert.match(chosen.detail, /looks deliberate — this is a note, not a fault/);
+
+  // A `*` block catches everybody and names nobody: usually a CDN default.
+  const swept = describeAccess(aiAccess(parseRobots('User-agent: *\nDisallow: /'), robotsVerdict));
+  assert.equal(swept.decided, false);
+  assert.match(swept.detail, /usually a CDN or plugin default rather than a decision anybody made/);
+  assert.ok(swept.answering.length > 0, 'the answering crawlers are shut out too');
+});
+
+// The half that matters: a site that lets the answer engines in says nothing at
+// all, rather than a line per agent confirming it.
+test('a site that blocks no AI crawler produces no finding', async () => {
+  const { aiAccess, describeAccess } = await import('../src/agents-ai.mjs');
+  assert.equal(describeAccess(aiAccess(parseRobots('User-agent: *\nAllow: /'), robotsVerdict)), null);
+  assert.equal(describeAccess(aiAccess(parseRobots(''), robotsVerdict)), null);
+  // A Disallow that does not reach the root is not a block on the site.
+  assert.equal(
+    describeAccess(aiAccess(parseRobots('User-agent: *\nDisallow: /admin'), robotsVerdict)),
+    null,
+  );
+});
+
+// End to end through siteChecks, which is where the two files are actually
+// fetched — and where the contradiction lives.
+test('llms.txt beside a Disallow on the answering crawlers is a conflict', async () => {
+  const origin = 'https://x.test';
+  const routes = (url) => {
+    if (url.endsWith('/robots.txt')) {
+      return { body: 'User-agent: PerplexityBot\nDisallow: /\nUser-agent: GPTBot\nDisallow: /' };
+    }
+    if (url.endsWith('/llms.txt')) return { body: '# x.test\n\n- [Home](/)' };
+    return notFound(url);
+  };
+  const out = await siteChecks(origin, fakeFetcher(routes), bareSite(origin), {
+    sitemapUrls: [`${origin}/p/`],
+  });
+
+  const blocked = out.find((finding) => finding.id === 'ai-crawler-blocked');
+  assert.ok(blocked, 'expected the block to be reported');
+  assert.equal(blocked.level, 'info', 'blocking is a decision, not a fault');
+
+  const conflict = out.find((finding) => finding.id === 'ai-crawler-conflict');
+  assert.ok(conflict, 'expected the contradiction to be reported');
+  assert.equal(conflict.level, 'warn');
+  assert.match(conflict.detail, /PerplexityBot/);
+  // GPTBot trains rather than answers, so it is not part of the contradiction:
+  // an llms.txt is still readable by an assistant that was never going to fetch
+  // the page live.
+  assert.doesNotMatch(conflict.detail, /GPTBot/);
+});
+
+// Both halves of the "does not fire" case: no llms.txt, and no block.
+test('the AI conflict stays quiet without both halves of it', async () => {
+  const origin = 'https://x.test';
+  const run = async (routes) =>
+    (await siteChecks(origin, fakeFetcher(routes), bareSite(origin), { sitemapUrls: [`${origin}/p/`] }))
+      .map((finding) => finding.id);
+
+  // Blocked, but nothing invited them in the first place. The 404 is spelled
+  // out because this fixture answers 200 to anything it was not told about,
+  // which is indistinguishable from a site serving an empty llms.txt.
+  const noLlms = await run((url) => {
+    if (url.endsWith('/robots.txt')) return { body: 'User-agent: PerplexityBot\nDisallow: /' };
+    if (url.endsWith('/llms.txt')) return { status: 404 };
+    return notFound(url);
+  });
+  assert.ok(noLlms.includes('ai-crawler-blocked'));
+  assert.ok(!noLlms.includes('ai-crawler-conflict'));
+
+  // llms.txt, and everybody let in.
+  const welcoming = await run((url) => {
+    if (url.endsWith('/robots.txt')) return { body: 'User-agent: *\nAllow: /' };
+    if (url.endsWith('/llms.txt')) return { body: '# x.test' };
+    return notFound(url);
+  });
+  assert.ok(!welcoming.includes('ai-crawler-blocked'));
+  assert.ok(!welcoming.includes('ai-crawler-conflict'));
+  assert.ok(!welcoming.includes('llms-missing'));
+});
+
+// --- Search Console: position and queries ---------------------------------
+// The one ranking in this tool, and it is allowed here for one reason: Google
+// measured it. Nothing below asks what a page *should* rank for, which is the
+// part every keyword tool invents.
+
+test('position comes back with the traffic, rounded to a tenth', async () => {
+  const { pageTraffic } = await import('../src/console.mjs');
+  const traffic = await pageTraffic('https://x.test/', { clientId: 'c', clientSecret: 's', refreshToken: 'r' }, {
+    fetcher: async (url) => {
+      if (String(url).includes('/token')) return { ok: true, json: async () => ({ access_token: 't' }) };
+      return {
+        ok: true,
+        json: async () => ({
+          rows: [
+            { keys: ['https://x.test/a/'], impressions: 400, clicks: 9, position: 12.3456 },
+            // No position in the row: absent, never zero. A page "ranking 0"
+            // would sort ahead of every real one.
+            { keys: ['https://x.test/b/'], impressions: 3, clicks: 0 },
+          ],
+        }),
+      };
+    },
+  });
+  assert.equal(traffic.get('https://x.test/a').position, 12.3);
+  assert.equal('position' in traffic.get('https://x.test/b'), false);
+});
+
+test('queries come back per page, most-shown first and capped', async () => {
+  const { pageQueries } = await import('../src/console.mjs');
+  const byPage = await pageQueries('https://x.test/', { clientId: 'c', clientSecret: 's', refreshToken: 'r' }, {
+    perPage: 2,
+    fetcher: async (url) => {
+      if (String(url).includes('/token')) return { ok: true, json: async () => ({ access_token: 't' }) };
+      return {
+        ok: true,
+        json: async () => ({
+          rows: [
+            // Google orders by clicks; a query with impressions and no clicks
+            // is exactly the one worth naming, so this re-sorts.
+            { keys: ['https://x.test/a/', 'cheap widgets'], impressions: 10, clicks: 5, position: 4 },
+            { keys: ['https://x.test/a/', 'best widgets'], impressions: 900, clicks: 0, position: 11.2 },
+            { keys: ['https://x.test/a/', 'widget reviews'], impressions: 50, clicks: 1, position: 30 },
+            { keys: ['https://x.test/b/', 'about us'], impressions: 4, clicks: 0, position: 2 },
+          ],
+        }),
+      };
+    },
+  });
+  assert.deepEqual(byPage.get('https://x.test/a').map((r) => r.query), ['best widgets', 'widget reviews']);
+  assert.equal(byPage.get('https://x.test/b').length, 1);
+});
+
+test('striking distance is page two, with enough impressions to be real', async () => {
+  const { strikingDistance } = await import('../src/console.mjs');
+  const traffic = new Map([
+    ['https://x.test/two', { impressions: 900, clicks: 1, position: 12.4 }],
+    // Page one already. Not an opportunity, it is a result.
+    ['https://x.test/one', { impressions: 5000, clicks: 400, position: 3.1 }],
+    // Page two, and shown twice. Noise, and naming it makes the list unreadable.
+    ['https://x.test/noise', { impressions: 2, clicks: 0, position: 13.0 }],
+    // Far enough back that "two places" is not the fix.
+    ['https://x.test/far', { impressions: 800, clicks: 0, position: 44 }],
+    // Ranked by nothing Google told us.
+    ['https://x.test/unranked', { impressions: 900, clicks: 0 }],
+  ]);
+  const queries = new Map([
+    ['https://x.test/two', [
+      { query: 'widgets', impressions: 900, clicks: 1, position: 14 },
+      { query: 'best widgets', impressions: 100, clicks: 0, position: 11.1 },
+    ]],
+  ]);
+
+  const rows = strikingDistance(traffic, queries);
+  assert.deepEqual(rows.map((r) => r.page), ['https://x.test/two']);
+  // The query it is closest on, not the one it is shown most for — that is the
+  // one worth looking at first.
+  assert.equal(rows[0].best.query, 'best widgets');
+
+  // And with no queries fetched at all, the positions still stand.
+  assert.equal(strikingDistance(traffic, null)[0].best, null);
+});
+
+// A cause carries where Google puts its best page, so the ordering in every
+// report can prefer a template on page two over one nobody has ever been shown.
+test('a cause carries the best position of its pages', () => {
+  const findings = [
+    { level: 'warn', id: 'desc-missing', title: 'x', url: 'https://x.test/a/', traffic: { impressions: 10, clicks: 0, position: 30 } },
+    { level: 'warn', id: 'desc-missing', title: 'x', url: 'https://x.test/b/', traffic: { impressions: 90, clicks: 1, position: 4.2 } },
+  ];
+  const [cause] = byCause(findings);
+  assert.equal(cause.position, 4.2);
+  assert.match(causeScope(cause, 2), /100 impressions in 28 days, best at position 4.2/);
+
+  // Without Search Console there is no position and the sentence does not
+  // mention one, rather than saying "position null".
+  const [plain] = byCause(findings.map(({ traffic, ...rest }) => rest));
+  assert.equal(plain.position, null);
+  assert.doesNotMatch(causeScope(plain, 2), /position/);
+});
+
+// End to end: two calls, and the second one failing must not take the first
+// one's answer down with it.
+test('the queries call is best-effort, and its failure keeps the positions', async () => {
+  const { searchConsole } = await import('../src/console.mjs');
+  const findings = [{ id: 'thin-content', url: 'https://x.test/two/' }];
+
+  let call = 0;
+  const notes = await searchConsole('https://x.test', findings, {
+    credentials: { clientId: 'c', clientSecret: 's', refreshToken: 'r' },
+    fetcher: async (url) => {
+      if (String(url).includes('/token')) return { ok: true, json: async () => ({ access_token: 't' }) };
+      call += 1;
+      // First call is the per-page one; the second asks for queries and fails.
+      if (call > 1) return { ok: false, status: 500, json: async () => ({ error: { message: 'nope' } }) };
+      return {
+        ok: true,
+        json: async () => ({
+          rows: [{ keys: ['https://x.test/two/'], impressions: 900, clicks: 1, position: 12.4 }],
+        }),
+      };
+    },
+  });
+
+  // The position still reached the finding.
+  assert.equal(findings[0].traffic.position, 12.4);
+  // And the striking list is still there, without a query to name.
+  const striking = notes.find((note) => note.id === 'search-console-striking');
+  assert.ok(striking, 'expected the page-two list');
+  assert.match(striking.detail, /position 12.4, 900 impressions/);
+  assert.doesNotMatch(striking.detail, /best on/);
+  // And the report says the half that did not run, rather than leaving it to
+  // read as "no keywords".
+  const summary = notes.find((note) => note.id === 'search-console');
+  assert.match(summary.detail, /queries for these pages could not be read/);
+  // Notes, never errors: this is an opportunity, not a fault.
+  assert.ok(notes.every((note) => note.level === 'info'));
+});
+
+// The half that matters: a site whose pages all rank on page one, or not at
+// all, gets no page-two list rather than an empty one.
+test('no page-two list when nothing is on page two', async () => {
+  const { searchConsole } = await import('../src/console.mjs');
+  const notes = await searchConsole('https://x.test', [{ id: 'thin-content', url: 'https://x.test/a/' }], {
+    credentials: { clientId: 'c', clientSecret: 's', refreshToken: 'r' },
+    fetcher: async (url) => {
+      if (String(url).includes('/token')) return { ok: true, json: async () => ({ access_token: 't' }) };
+      return {
+        ok: true,
+        json: async () => ({ rows: [{ keys: ['https://x.test/a/'], impressions: 5000, clicks: 400, position: 2.1 }] }),
+      };
+    },
+  });
+  assert.ok(!notes.some((note) => note.id === 'search-console-striking'));
+  // The average position is weighted by impressions and reported once.
+  assert.match(notes[0].detail, /Average position across the 1 crawled page Google ranks: 2.1/);
+});
+
+// Found on a live property, not by a test: a site with 99 impressions over 28
+// days gets HTTP 200 and zero rows for the query dimension, because Google
+// withholds any search too rare to be anonymous. Silence there reads exactly
+// like "this site is found for nothing", which is a different claim.
+test('an empty query answer is explained, not left to look like no keywords', async () => {
+  const { searchConsole } = await import('../src/console.mjs');
+  let call = 0;
+  const notes = await searchConsole('https://x.test', [{ id: 'thin-content', url: 'https://x.test/a/' }], {
+    credentials: { clientId: 'c', clientSecret: 's', refreshToken: 'r' },
+    fetcher: async (url) => {
+      if (String(url).includes('/token')) return { ok: true, json: async () => ({ access_token: 't' }) };
+      call += 1;
+      if (call > 1) return { ok: true, json: async () => ({ rows: [] }) };
+      return {
+        ok: true,
+        json: async () => ({ rows: [{ keys: ['https://x.test/a/'], impressions: 15, clicks: 1, position: 1.2 }] }),
+      };
+    },
+  });
+  const summary = notes.find((note) => note.id === 'search-console');
+  assert.match(summary.detail, /withholds any search too rare to be anonymous/);
+  assert.match(summary.detail, /positions above are unaffected/);
+});
+
+// And a property that does return queries says nothing about thresholds.
+test('a property with query data gets no explanation it does not need', async () => {
+  const { searchConsole } = await import('../src/console.mjs');
+  let call = 0;
+  const notes = await searchConsole('https://x.test', [{ id: 'thin-content', url: 'https://x.test/a/' }], {
+    credentials: { clientId: 'c', clientSecret: 's', refreshToken: 'r' },
+    fetcher: async (url) => {
+      if (String(url).includes('/token')) return { ok: true, json: async () => ({ access_token: 't' }) };
+      call += 1;
+      if (call > 1) {
+        return { ok: true, json: async () => ({ rows: [{ keys: ['https://x.test/a/', 'widgets'], impressions: 9, clicks: 0, position: 3 }] }) };
+      }
+      return { ok: true, json: async () => ({ rows: [{ keys: ['https://x.test/a/'], impressions: 15, clicks: 1, position: 1.2 }] }) };
+    },
+  });
+  const summary = notes.find((note) => note.id === 'search-console');
+  assert.doesNotMatch(summary.detail, /threshold|could not be read/);
+});
+
+// --- llms.txt -------------------------------------------------------------
+// Sibling to the sitemap writer, and held to the same rule: every line is a
+// string the site already serves. The refusals matter more than the file — this
+// is handed to an assistant as the authoritative summary of a site, and one
+// built from a third of it is worse than none, because it looks complete.
+
+const llmsPage = (url, doc = {}) => ({
+  url,
+  res: { ok: true, status: 200 },
+  doc: { title: 'A page', description: '', robots: null, canonical: [], ...doc },
+});
+
+test('llms.txt is the site\'s own words, grouped by section', async () => {
+  const { buildLlms } = await import('../src/llms.mjs');
+  const built = buildLlms(
+    [
+      llmsPage('https://x.test/', { title: 'Widgets Ltd', description: 'We make widgets.' }),
+      llmsPage('https://x.test/blog/one', { title: 'One', description: 'The first post.' }),
+      llmsPage('https://x.test/blog/two', { title: 'Two' }),
+    ],
+    { origin: 'https://x.test' },
+  );
+
+  assert.equal(built.refused, null);
+  // The site's own name for itself, from the home page, never invented.
+  assert.match(built.text, /^# Widgets Ltd\n/);
+  assert.match(built.text, /^> We make widgets\.$/m);
+  assert.match(built.text, /^## \/blog\/$/m);
+  assert.match(built.text, /^- \[One\]\(https:\/\/x\.test\/blog\/one\): The first post\.$/m);
+  // A page with no description gets a line without one rather than a sentence
+  // somebody made up about it.
+  assert.match(built.text, /^- \[Two\]\(https:\/\/x\.test\/blog\/two\)$/m);
+  assert.equal(built.urls.length, 3);
+});
+
+test('a title with Markdown in it cannot break the link', async () => {
+  const { buildLlms } = await import('../src/llms.mjs');
+  const built = buildLlms([llmsPage('https://x.test/', { title: 'Widgets [2026] (new)' })], {
+    origin: 'https://x.test',
+  });
+  // An unescaped ] closes the link early and silently swallows the URL — the
+  // sort of thing that turns up on one product page in four hundred.
+  assert.match(built.text, /# Widgets \\\[2026\\\] \\\(new\\\)/);
+});
+
+test('llms.txt leaves out what a sitemap would leave out, and counts it', async () => {
+  const { buildLlms } = await import('../src/llms.mjs');
+  const built = buildLlms(
+    [
+      llmsPage('https://x.test/', { title: 'Home' }),
+      llmsPage('https://x.test/hidden', { title: 'Hidden', robots: 'noindex' }),
+      llmsPage('https://x.test/dupe', { title: 'Dupe', canonical: ['https://x.test/'] }),
+      llmsPage('https://x.test/untitled', { title: null }),
+      { url: 'https://x.test/gone', res: { ok: false, status: 404 }, doc: null },
+    ],
+    { origin: 'https://x.test' },
+  );
+  assert.deepEqual(built.urls, ['https://x.test/']);
+  assert.deepEqual(built.excluded, {
+    noindex: 1, 'canonical-elsewhere': 1, 'no-title': 1, status: 1,
+  });
+});
+
+// The half that matters. A file built from a fraction of a site is worse than
+// no file: it looks complete.
+test('a partial crawl writes no llms.txt, and says which run would', async () => {
+  const { buildLlms, describeLlms } = await import('../src/llms.mjs');
+
+  const cut = buildLlms([llmsPage('https://x.test/')], { origin: 'https://x.test', truncated: 300 });
+  assert.equal(cut.text, null);
+  assert.match(cut.refused, /--limit 301/);
+  assert.match(describeLlms(cut, 'llms.txt'), /Did not write llms.txt/);
+
+  const throttled = buildLlms([llmsPage('https://x.test/')], { origin: 'https://x.test', rateLimited: 4 });
+  assert.equal(throttled.text, null);
+  assert.match(throttled.refused, /lower --concurrency/);
+
+  // And nothing worth writing is a refusal too, not an empty file.
+  const nothing = buildLlms([llmsPage('https://x.test/', { title: null })], { origin: 'https://x.test' });
+  assert.equal(nothing.text, null);
+  assert.match(nothing.refused, /nothing to write/);
+});
+
+test('a run only builds llms.txt when it was asked to', async () => {
+  const site = await startFixtureSite();
+  try {
+    const quiet = await audit(site.origin, { limit: 30 });
+    assert.equal(quiet.llms, undefined, 'not asked for, so not built');
+
+    const asked = await audit(site.origin, { limit: 30, writeLlms: 'llms.txt' });
+    assert.ok(asked.llms, 'asked for, so built');
+    assert.ok(asked.llms.text || asked.llms.refused, 'either a file or a reason there is none');
+  } finally {
+    await site.stop();
+  }
+});
+
+// Found by generating an llms.txt for a real site and reading it: the file
+// introduced the site as "Nurkamol Vakhidov — Web Developer, Automation &amp;
+// DevOps". `attr()` has decoded entities since it was written, so every meta
+// description was fine — but a <title> and an <h1> are element text, went
+// through none of it, and arrived undecoded in the report, in the CSV, in the
+// length `title-long` is supposed to be measuring against what Google shows,
+// and in the file handed to an assistant as the site's own name for itself.
+test('a title and a heading are decoded, like every attribute already was', () => {
+  const doc = parseHtml(
+    '<html><head><title>Widgets &amp; Co &mdash; Home</title>' +
+      '<meta name="description" content="Tea &amp; coffee"></head>' +
+      '<body><main><h1>Tea &amp; Coffee</h1><h2>Prices &lt; &pound;10</h2></main></body></html>',
+    'https://x.test/',
+  );
+  assert.equal(doc.title, 'Widgets & Co — Home');
+  assert.equal(doc.description, 'Tea & coffee');
+  assert.deepEqual(doc.h1, ['Tea & Coffee']);
+  assert.equal(doc.h2[0], 'Prices < £10');
+
+  // And the length checks now measure the characters Google shows rather than
+  // the five an ampersand was costing.
+  assert.equal(doc.title.length, 19);
+});
+
+// Hex numeric references were not handled at all, and `&#x2019;` is what a CMS
+// emits for the apostrophe in "Widget's" — so that title arrived eight
+// characters longer than Google measures it.
+test('numeric entities decode in both bases, and a malformed one is survivable', () => {
+  const doc = parseHtml(
+    '<html><head><title>Widget&#x2019;s &pound;10 &#215; 3</title></head><body></body></html>',
+    'https://x.test/',
+  );
+  assert.equal(doc.title, 'Widget\u2019s £10 × 3');
+
+  // A code point outside Unicode throws from String.fromCodePoint, and one
+  // page's broken title is not a reason for a crawl to stop.
+  const bad = parseHtml('<html><head><title>a &#999999999; b</title></head></html>', 'https://x.test/');
+  assert.equal(bad.title, 'a  b');
+});
+
+test('a page with no title is still null, not the string "null"', () => {
+  const doc = parseHtml('<html><head></head><body></body></html>', 'https://x.test/');
+  assert.equal(doc.title, null);
+});
+
+// --- structured data, generated ------------------------------------------
+// The narrowest rule in this project, and an absolute one: every value emitted
+// is a string this crawl read off this site. Structured data that describes a
+// site inaccurately is worse than none — it is a machine-readable claim the
+// page does not support, which is a manual-action category at Google.
+
+const schemaPage = (url, doc = {}) => ({
+  url,
+  res: { ok: true, status: 200 },
+  doc: {
+    title: 'A page', description: '', robots: null, canonical: [], h1: [], og: {}, icons: [],
+    jsonld: [], links: { internal: [], inMain: [], external: [], anchorTexts: [] },
+    ...doc,
+  },
+});
+
+test('a breadcrumb is named by the site, never by its slug', async () => {
+  const { buildSchema } = await import('../src/schema.mjs');
+  const built = buildSchema(
+    [
+      schemaPage('https://x.test/', { title: 'Widgets Ltd | Home', h1: ['Widgets'] }),
+      schemaPage('https://x.test/docs', { title: 'Docs | Widgets Ltd', h1: ['Docs'] }),
+      schemaPage('https://x.test/docs/assets', { title: 'Assets | Widgets Ltd', h1: ['Assets'] }),
+    ],
+    { origin: 'https://x.test' },
+  );
+
+  const crumb = built.generated.find((e) => e.url === 'https://x.test/docs/assets');
+  // The h1s, not the titles. A trail built from titles renders the whole site
+  // name at every step, which is what the first live run of this produced.
+  assert.deepEqual(crumb.jsonld.itemListElement.map((i) => i.name), ['Widgets', 'Docs', 'Assets']);
+  assert.deepEqual(crumb.jsonld.itemListElement.map((i) => i.position), [1, 2, 3]);
+});
+
+test('what the site calls a page in its own links is a name too', async () => {
+  const { buildSchema } = await import('../src/schema.mjs');
+  const linksTo = (href, name, times = 2) => ({
+    links: { internal: [], inMain: [], external: [], anchorTexts: Array(times).fill({ href, name }) },
+  });
+  const built = buildSchema(
+    [
+      schemaPage('https://x.test/', { h1: ['Widgets'], ...linksTo('https://x.test/docs', 'Documentation') }),
+      // Two h1s: the page does not clearly name itself, which this tool already
+      // reports as a fault. The navigation does name it, consistently.
+      schemaPage('https://x.test/docs', { title: 'Docs | Widgets Ltd', h1: ['Widgets', 'Docs'] }),
+      schemaPage('https://x.test/docs/assets', { h1: ['Assets'] }),
+    ],
+    { origin: 'https://x.test' },
+  );
+  const crumb = built.generated.find((e) => e.url === 'https://x.test/docs/assets');
+  assert.deepEqual(crumb.jsonld.itemListElement.map((i) => i.name), ['Widgets', 'Documentation', 'Assets']);
+});
+
+// The half that matters, three times over: no name, no trail, no markup.
+test('a step that cannot be named honestly is skipped, not invented', async () => {
+  const { buildSchema } = await import('../src/schema.mjs');
+
+  // "Read more" is a link, not a name.
+  const generic = buildSchema(
+    [
+      schemaPage('https://x.test/', {
+        h1: ['Widgets'],
+        links: { internal: [], inMain: [], external: [], anchorTexts: [
+          { href: 'https://x.test/docs', name: 'read more' },
+          { href: 'https://x.test/docs', name: 'read more' },
+        ] },
+      }),
+      schemaPage('https://x.test/docs', { title: 'Docs | Widgets Ltd', h1: ['A', 'B'] }),
+      schemaPage('https://x.test/docs/assets', { h1: ['Assets'] }),
+    ],
+    { origin: 'https://x.test' },
+  );
+  assert.ok(!generic.generated.some((e) => e.jsonld['@type'] === 'BreadcrumbList'));
+  // One page could not be named. The other two are at the top of the site and
+  // need no trail at all, which is a different answer and counted as one.
+  assert.equal(generic.skipped['no-complete-trail'], 1);
+  assert.equal(generic.skipped['top-level'], 2);
+
+  // An ancestor that was never crawled: no title, no anchor, no trail.
+  const gap = buildSchema(
+    [
+      schemaPage('https://x.test/', { h1: ['Widgets'] }),
+      schemaPage('https://x.test/docs/assets', { h1: ['Assets'] }),
+    ],
+    { origin: 'https://x.test' },
+  );
+  assert.ok(!gap.generated.some((e) => e.jsonld['@type'] === 'BreadcrumbList'));
+
+  // And a site that names itself nowhere gets no Organization, rather than one
+  // named after the home page's title with the tagline still attached.
+  assert.ok(!gap.generated.some((e) => e.jsonld['@type'] === 'Organization'));
+  assert.equal(gap.skipped['no-og-site-name'], 1);
+});
+
+test('markup a page already has is never generated a second time', async () => {
+  const { buildSchema } = await import('../src/schema.mjs');
+  const built = buildSchema(
+    [
+      schemaPage('https://x.test/', {
+        h1: ['Widgets'],
+        og: { 'og:site_name': 'Widgets Ltd' },
+        jsonld: [
+          { ok: true, data: { '@graph': [{ '@type': 'WebSite' }, { '@type': 'Organization' }] } },
+        ],
+      }),
+      schemaPage('https://x.test/docs', { h1: ['Docs'] }),
+      schemaPage('https://x.test/docs/assets', {
+        h1: ['Assets'],
+        jsonld: [{ ok: true, data: { '@type': 'BreadcrumbList' } }],
+      }),
+    ],
+    { origin: 'https://x.test' },
+  );
+  // Found inside a @graph, which is where most CMSs put it.
+  assert.equal(built.skipped['already-has-website'], 1);
+  assert.equal(built.skipped['already-has-organization'], 1);
+  assert.equal(built.skipped['already-has-breadcrumbs'], 1);
+
+  // A site that already declares everything and a site that gave nothing to
+  // build from are two different answers. Throwing the reasons away on the
+  // refusal made them read the same.
+  assert.match(built.refused, /already declares everything.*good version of this answer/);
+  const { describeSchema } = await import('../src/schema.mjs');
+  assert.match(describeSchema(built, 'schema.json'), /already declares a BreadcrumbList/);
+});
+
+test('the organisation is named only by og:site_name', async () => {
+  const { buildSchema } = await import('../src/schema.mjs');
+  const built = buildSchema(
+    [schemaPage('https://x.test/', {
+      title: 'Widgets Ltd | The best widgets in the world, since 1994',
+      h1: ['Widgets'],
+      og: { 'og:site_name': 'Widgets Ltd' },
+      icons: ['https://x.test/icon.png'],
+    })],
+    { origin: 'https://x.test' },
+  );
+  const org = built.generated.find((e) => e.jsonld['@type'] === 'Organization');
+  assert.equal(org.jsonld.name, 'Widgets Ltd');
+  assert.equal(org.jsonld.logo, 'https://x.test/icon.png');
+  assert.equal(org.jsonld.url, 'https://x.test');
+});
+
+test('a partial crawl generates no structured data at all', async () => {
+  const { buildSchema, describeSchema } = await import('../src/schema.mjs');
+  const cut = buildSchema([schemaPage('https://x.test/')], { origin: 'https://x.test', truncated: 40 });
+  assert.equal(cut.json, null);
+  assert.match(cut.refused, /--limit 41/);
+  assert.match(describeSchema(cut, 'schema.json'), /Did not write schema.json/);
+});
+
+// --- opening a browser ----------------------------------------------------
+// Nine lines rather than a dependency, and the platform table is the whole of
+// it. `start` is the one that bites: it is a cmd builtin rather than a program,
+// and without the empty title argument it steals the URL as the window title
+// and opens nothing.
+
+test('every platform gets the launcher it actually has', async () => {
+  const { opener } = await import('../src/open-url.mjs');
+  assert.deepEqual(opener('darwin'), { command: 'open', args: [] });
+  assert.deepEqual(opener('linux'), { command: 'xdg-open', args: [] });
+  assert.deepEqual(opener('win32'), { command: 'cmd', args: ['/c', 'start', ''] });
+  // A system with no answer says so rather than guessing at one.
+  assert.equal(opener('android'), null);
+});
+
+test('opening is detached, ignored and never fatal', async () => {
+  const { openUrl } = await import('../src/open-url.mjs');
+  const calls = [];
+  const fake = (command, args, options) => {
+    calls.push({ command, args, options });
+    return { on() {}, unref() {} };
+  };
+
+  assert.equal(openUrl('http://127.0.0.1:4321/', { platform: 'linux', spawnFn: fake }), true);
+  assert.deepEqual(calls[0].args, ['http://127.0.0.1:4321/']);
+  // A server must outlive the launcher it started.
+  assert.equal(calls[0].options.detached, true);
+  assert.equal(calls[0].options.stdio, 'ignore');
+
+  // The empty title, or Windows opens nothing at all.
+  openUrl('http://x/', { platform: 'win32', spawnFn: fake });
+  assert.deepEqual(calls[1].args, ['/c', 'start', '', 'http://x/']);
+
+  // Nothing to try, and a launcher that will not start: false, never a throw.
+  // Failing to open a browser is not a reason for a server not to run.
+  assert.equal(openUrl('http://x/', { platform: 'android', spawnFn: fake }), false);
+  assert.equal(
+    openUrl('http://x/', { platform: 'linux', spawnFn: () => { throw new Error('ENOENT'); } }),
+    false,
+  );
+});
+
+// --- the library the local server keeps -----------------------------------
+// The window has kept every finished run since 1.23.0 and `--serve` kept none,
+// so somebody on Linux or Windows got one report and lost it the moment they
+// audited something else. A seven-minute crawl should only ever happen once,
+// and that is not a macOS-only claim.
+
+test('each platform keeps reports where that platform keeps documents', async () => {
+  const { libraryRoot } = await import('../src/library.mjs');
+  const env = { HOME: '/h' };
+  // Deliberately the same path Support.directory() uses on the Swift side —
+  // named for the bundle id — so the window and the browser share one library
+  // rather than each having their own.
+  assert.match(libraryRoot(env, 'darwin'), /Library\/Application Support\/seo-audit$/);
+  assert.match(libraryRoot({ ...env, APPDATA: 'C:\\Users\\a\\AppData\\Roaming' }, 'win32'), /seo-audit$/);
+  assert.match(libraryRoot({ ...env, XDG_DATA_HOME: '/h/.local/share' }, 'linux'), /\.local\/share\/seo-audit$/);
+  assert.equal(libraryRoot({ SEO_AUDIT_HOME: '/somewhere' }, 'linux'), '/somewhere');
+});
+
+test('a run is kept byte for byte, and listed newest first', async () => {
+  const { library } = await import('../src/library.mjs');
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+
+  const root = mkdtempSync(join(tmpdir(), 'seo-lib-'));
+  try {
+    const store = library(root);
+    const payload = (origin, score) => ({
+      meta: { origin, pages: 3 },
+      findings: [{ level: 'warn', id: 'desc-missing', title: 'x', detail: 'y', url: `${origin}/a` }],
+      causes: [{ id: 'desc-missing' }],
+      score: { score },
+      // A field this store knows nothing about. It must survive, which is the
+      // whole reason the engine's exact JSON is what gets written.
+      somethingLater: { kept: true },
+    });
+
+    const first = store.keep(payload('https://a.test', 91), { finishedAt: '2026-01-01T00:00:00Z' });
+    const second = store.keep(payload('https://b.test', 40), { finishedAt: '2026-02-01T00:00:00Z' });
+
+    assert.equal(first.host, 'a.test');
+    assert.equal(first.score, 91);
+    assert.equal(first.warnings, 1);
+    assert.deepEqual(store.list().map((r) => r.id), [second.id, first.id]);
+
+    const back = store.read(first.id);
+    assert.equal(back.meta.origin, 'https://a.test');
+    assert.deepEqual(back.somethingLater, { kept: true });
+    assert.ok(store.bytes() > 0);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// An id arrives off a URL, so it is checked rather than trusted. Anything but a
+// UUID must not be able to become a path.
+test('an id that is not an id cannot become a path', async () => {
+  const { library } = await import('../src/library.mjs');
+  const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+
+  const root = mkdtempSync(join(tmpdir(), 'seo-lib-'));
+  try {
+    writeFileSync(join(root, 'secret.json'), '{"meta":{"origin":"nope"}}');
+    const store = library(root);
+    for (const attempt of ['../secret', '../../etc/passwd', '', null, 'a'.repeat(36)]) {
+      assert.equal(store.read(attempt), null, `${attempt} should not resolve`);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('the list is a list to click, not an archive', async () => {
+  const { library } = await import('../src/library.mjs');
+  const { mkdtempSync, rmSync, readdirSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+
+  const root = mkdtempSync(join(tmpdir(), 'seo-lib-'));
+  try {
+    const store = library(root);
+    for (let i = 0; i < 45; i += 1) {
+      store.keep({ meta: { origin: 'https://x.test', pages: 1 }, findings: [], causes: [] },
+        { finishedAt: `2026-01-${String((i % 28) + 1).padStart(2, '0')}T00:00:0${i % 10}Z` });
+    }
+    assert.equal(store.list().length, 40);
+    // And the files went with the rows, rather than accumulating unseen.
+    assert.equal(readdirSync(join(root, 'reports')).length, 40);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// An index entry whose file is gone is a row that opens onto nothing, which is
+// worse than not listing it — a folder can be emptied by a sync tool without
+// the index being told.
+test('a row whose file has gone is not listed', async () => {
+  const { library } = await import('../src/library.mjs');
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+
+  const root = mkdtempSync(join(tmpdir(), 'seo-lib-'));
+  try {
+    const store = library(root);
+    const kept = store.keep({ meta: { origin: 'https://x.test', pages: 1 }, findings: [], causes: [] });
+    rmSync(join(root, 'reports', `${kept.id}.json`));
+    assert.deepEqual(store.list(), []);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// --- the export list ------------------------------------------------------
+// The list of formats was written out twice — once in the macOS app's
+// ExportFormat and once in the Raycast extension — and a third copy for the
+// served window would have been the point at which they started disagreeing
+// about whether "Structured data" is called that.
+
+test('the format list is one list, and every entry is complete', async () => {
+  const { FORMATS, formatById } = await import('../src/exports.mjs');
+  assert.deepEqual(FORMATS.map((f) => f.id),
+    ['html', 'markdown', 'csv', 'json', 'sitemap', 'llms', 'schema']);
+  for (const format of FORMATS) {
+    assert.ok(format.label?.length > 2, `${format.id} needs a label`);
+    assert.ok(format.extension?.length, `${format.id} needs an extension`);
+    assert.match(format.mime, /\//, `${format.id} needs a media type a browser will honour`);
+    assert.ok(format.detail?.length > 15, `${format.id} needs a sentence somebody can read`);
+  }
+  assert.equal(formatById('nope'), null);
+});
+
+test('a saved file is named for the site and the day', async () => {
+  const { filenameFor } = await import('../src/exports.mjs');
+  const at = new Date('2026-08-29T10:00:00Z');
+  assert.equal(filenameFor('csv', 'jekyllrb.com', at), 'seo-audit-jekyllrb.com-2026-08-29.csv');
+  assert.equal(filenameFor('llms', 'x.test', at), 'seo-audit-x.test-2026-08-29.txt');
+  // Anything a filesystem would argue about is replaced rather than escaped.
+  assert.match(filenameFor('html', 'a site/with slashes', at), /^seo-audit-a-site-with-slashes-/);
+});
+
+test('what a run did not build carries the reason, not an empty file', async () => {
+  const { renderExport } = await import('../src/exports.mjs');
+  const meta = { origin: 'https://x.test', pages: 1, date: '2026-01-01' };
+  const bare = { meta, findings: [], causes: [] };
+
+  // Never asked for.
+  assert.match(renderExport('sitemap', bare).refused, /did not build a sitemap/);
+  assert.match(renderExport('llms', bare).refused, /did not build an llms.txt/);
+  assert.match(renderExport('schema', bare).refused, /did not build any structured data/);
+
+  // Asked for and refused: the engine's own reason travels, because it names
+  // the run that would have worked.
+  const cut = renderExport('llms', {
+    ...bare,
+    llms: { text: null, urls: [], sections: 0, refused: 'The crawl stopped at its limit. Run again with --limit 210.' },
+  });
+  assert.equal(cut.text, null);
+  assert.match(cut.refused, /--limit 210/);
+
+  // And no report at all is its own answer.
+  assert.match(renderExport('html', null).refused, /no report to write/);
+  assert.match(renderExport('nonsense', bare).refused, /Unknown format/);
+});
+
+test('a saved report carries the score the window is showing', async () => {
+  const { renderExport } = await import('../src/exports.mjs');
+  const report = {
+    meta: { origin: 'https://x.test', pages: 4, date: '2026-01-01' },
+    findings: [{ level: 'warn', id: 'desc-missing', title: 'x', detail: 'y', url: 'https://x.test/a' }],
+    causes: [],
+    score: { score: 96, grade: 'A', lost: 1, checks: { passed: 2, failed: 1, skipped: 0 },
+             failed: [], passed: [], skipped: [], areas: [] },
+  };
+  assert.match(renderExport('markdown', report).text, /## Score: 96\/100 \(A\)/);
+  assert.match(renderExport('html', report).text, /Score 96 out of 100/);
+});
+
+// --- the rest of the domain ------------------------------------------------
+
+test('a DoH answer is read by record type, with the trailing dot taken off', async () => {
+  const answered = (body) => async () => ({ ok: true, async json() { return body; } });
+  const out = await resolveDns('x.test', 'A', {
+    fetchImpl: answered({
+      Status: 0,
+      // Asking for A on an alias answers with the CNAME *and* the addresses.
+      // Both are wanted, and neither may leak into the other's list.
+      Answer: [
+        { name: 'x.test', type: 5, data: 'target.example.net.' },
+        { name: 'target.example.net', type: 1, data: '198.51.100.7' },
+      ],
+    }),
+  });
+  assert.equal(out.ok, true);
+  assert.equal(out.status, 0);
+  assert.deepEqual(out.records, ['198.51.100.7']);
+  assert.deepEqual(out.cname, ['target.example.net']);
+});
+
+test('a resolver that does not answer is not a name that does not exist', async () => {
+  // The distinction the dangling-CNAME check rests on. `ok: false` means the
+  // lookup did not happen; an empty `records` means it did and there is
+  // nothing there. Reading the first as the second accuses a live domain.
+  const refused = await resolveDns('x.test', 'A', {
+    fetchImpl: async () => { throw new Error('ECONNRESET'); },
+  });
+  assert.equal(refused.ok, false);
+  assert.equal(refused.status, null);
+  assert.deepEqual(refused.records, []);
+
+  const nothing = await resolveDns('x.test', 'A', {
+    fetchImpl: async () => ({ ok: true, async json() { return { Status: 3 }; } }),
+  });
+  assert.equal(nothing.ok, true);
+  assert.equal(nothing.status, NXDOMAIN);
+});
+
+test('certificate transparency gives hostnames, not wildcards or other domains', async () => {
+  // certspotter's shape: one issuance, many names, already an array.
+  const answered = await certificateNames('x.test', {
+    fetchImpl: async () => ({
+      ok: true,
+      async json() {
+        return [
+          { dns_names: ['x.test', '*.x.test', 'www.x.test'] },
+          { dns_names: ['STAGING.X.TEST'] },        // the log is not case-normalised
+          { dns_names: ['shop.x.test', 'shop.x.test'] }, // one name, listed twice
+          { dns_names: ['unrelated.example.org'] }, // a certificate covering somebody else too
+        ];
+      },
+    }),
+  });
+  assert.equal(answered.source, 'certspotter');
+  assert.deepEqual(answered.names.sort(), ['shop.x.test', 'staging.x.test', 'www.x.test', 'x.test']);
+});
+
+test('the second log is asked when the first does not answer', async () => {
+  // Not a rare branch. Asked five times in forty seconds, crt.sh answered
+  // twice — one 502, two slow successes and two timeouts — which is why there
+  // is more than one source and why this path has a test.
+  let asked = 0;
+  const answered = await certificateNames('x.test', {
+    fetchImpl: async (url) => {
+      asked++;
+      // certspotter is first and is refusing.
+      if (url.includes('certspotter')) return { ok: false, status: 502 };
+      return {
+        ok: true,
+        // crt.sh's shape: many names packed into one newline-separated string.
+        async json() { return [{ name_value: 'staging.x.test\nx.test' }]; },
+      };
+    },
+  });
+  assert.equal(asked, 2, 'both sources were tried, in order');
+  assert.equal(answered.source, 'crt.sh');
+  assert.deepEqual(answered.names.sort(), ['staging.x.test', 'x.test']);
+});
+
+test('null only when every log failed, never an empty list', async () => {
+  // An empty list would report a domain with dozens of hosts as having none,
+  // which is the missing finding that reads exactly like a passing one. It
+  // takes every source failing to get there.
+  assert.equal(await certificateNames('x.test', { fetchImpl: async () => ({ ok: false }) }), null);
+  assert.equal(
+    await certificateNames('x.test', { fetchImpl: async () => { throw new Error('timed out'); } }),
+    null,
+  );
+  // A log that answers with nothing about this domain is an answer, and it is
+  // not the same as no log answering.
+  const empty = await certificateNames('x.test', {
+    fetchImpl: async () => ({ ok: true, async json() { return []; } }),
+  });
+  assert.deepEqual(empty, { source: 'certspotter', names: [] });
+});
+
+test('a numbered fleet collapses and distinct names survive', () => {
+  // cloudflare.com's log holds 3,425 names and roughly three thousand of them
+  // are `ssl2081.` and its siblings, none of which have existed for years.
+  const names = [...Array.from({ length: 40 }, (_, i) => `ssl${i}.x.test`), 'staging.x.test', 'staging2.x.test'];
+  const kept = collapseFleets(names);
+  assert.equal(kept.filter((n) => n.startsWith('ssl')).length, 2, 'the fleet collapses to two');
+  // Two shapes, both interesting, both kept — the case a digit-stripping rule
+  // would get wrong if it collapsed by prefix instead of by shape.
+  assert.ok(kept.includes('staging.x.test'));
+  assert.ok(kept.includes('staging2.x.test'));
+});
+
+test('an environment name outranks a service name, and a product is not an environment', () => {
+  const ranked = rankHosts(['cdn.x.test', 'staging.x.test', 'www.x.test', 'x.test'], 'x.test');
+  assert.equal(ranked[0], 'staging.x.test');
+  // The site itself is not a sibling of itself.
+  assert.ok(!ranked.includes('x.test'));
+  assert.ok(!ranked.includes('www.x.test'));
+
+  assert.ok(looksLikeStaging('staging.x.test'));
+  assert.ok(looksLikeStaging('uat.x.test'));
+  assert.ok(looksLikeStaging('dev2.x.test'));
+  // Deliberately not environments: companies ship all four as products, and
+  // reporting somebody's live beta as a leak is the false positive that gets a
+  // whole report closed.
+  for (const name of ['beta.x.test', 'demo.x.test', 'blog.x.test', 'shop.x.test']) {
+    assert.ok(!looksLikeStaging(name), `${name} should not read as an environment`);
+  }
+});
+
+/** A DoH stand-in. `zones` maps a hostname to what the resolver says about it. */
+const fakeDns = (zones) => async (name, type) => {
+  const zone = zones[name];
+  if (!zone) return { ok: true, status: NXDOMAIN, records: [], cname: [] };
+  return {
+    ok: true,
+    status: zone.status ?? 0,
+    records: (type === 'A' ? zone.a : zone[type.toLowerCase()]) ?? [],
+    cname: zone.cname ? [zone.cname] : [],
+  };
+};
+
+const paragraph = (word) => `${`${word} `.repeat(140)}`;
+const sitePage = (body) => `<html><head><title>Example</title></head><body><main>${body}</main></body></html>`;
+
+const hostRun = (routes, zones, names, opts = {}) =>
+  hostChecks('https://x.test', fakeFetcher(routes), {
+    certificateNames: async () => ({ source: 'test-log', names }),
+    resolveDns: fakeDns(zones),
+    ...opts,
+  });
+
+test('a subdomain whose CNAME points at a name that is gone is reported', async () => {
+  const { findings } = await hostRun(
+    () => ({ status: 404 }),
+    { 'blog.x.test': { cname: 'someone.wpengine.test', status: NXDOMAIN } },
+    ['blog.x.test'],
+  );
+  const found = findings.find((f) => f.id === 'subdomain-takeover');
+  assert.ok(found, 'a dangling alias is a finding');
+  assert.equal(found.level, 'error');
+  assert.match(found.detail, /someone\.wpengine\.test/);
+});
+
+test('a CNAME that resolves is not a takeover', async () => {
+  // The half that matters. Every site behind a CDN is a CNAME to somewhere
+  // else, and reporting those would fire on almost every domain there is.
+  const { findings } = await hostRun(
+    () => ({ status: 404 }),
+    { 'www.x.test': { cname: 'x.test.cdn.example', a: ['198.51.100.1'] } },
+    ['www.x.test'],
+  );
+  assert.equal(findings.filter((f) => f.id === 'subdomain-takeover').length, 0);
+});
+
+test('a live, indexable staging copy is reported', async () => {
+  const { findings, hosts } = await hostRun(
+    (url) => (url.includes('robots.txt') ? { status: 404 } : { body: sitePage(paragraph('staging')) }),
+    { 'staging.x.test': { a: ['198.51.100.9'] } },
+    ['staging.x.test'],
+  );
+  const found = findings.find((f) => f.id === 'staging-indexable');
+  assert.ok(found, 'an open staging host is a finding');
+  assert.equal(found.level, 'warn');
+  assert.equal(found.url, 'https://staging.x.test/');
+  // The inventory is shipped alongside, so a reader can check the finding
+  // rather than take it.
+  assert.equal(hosts.rows[0].host, 'staging.x.test');
+  assert.deepEqual(hosts.rows[0].addresses, ['198.51.100.9']);
+});
+
+test('a staging host somebody already closed is not reported', async () => {
+  // Four separate ways of having dealt with it, and each one has to silence the
+  // check on its own. This is the half of the test that keeps the check from
+  // crying wolf at every company that has a staging environment at all.
+  const closed = {
+    'a noindex meta tag': (url) =>
+      url.includes('robots.txt')
+        ? { status: 404 }
+        : { body: '<html><head><meta name="robots" content="noindex"></head><body><main>x</main></body></html>' },
+    'an X-Robots-Tag header': (url) =>
+      url.includes('robots.txt')
+        ? { status: 404 }
+        : { body: sitePage('x'), headers: { 'content-type': 'text/html', 'x-robots-tag': 'noindex' } },
+    'a robots.txt that disallows everything': (url) =>
+      url.includes('robots.txt')
+        ? { body: 'User-agent: *\nDisallow: /', headers: { 'content-type': 'text/plain' } }
+        : { body: sitePage('x') },
+    'a canonical pointing at production': (url) =>
+      url.includes('robots.txt')
+        ? { status: 404 }
+        : { body: '<html><head><link rel="canonical" href="https://x.test/"></head><body><main>x</main></body></html>' },
+    'a redirect to a different sibling host': (url) =>
+      // dev.jquery.com 301s to bugs.jquery.com, which answers 200 with HTML at
+      // its own root. The old test only knew about the canonical host, so this
+      // came through as a leaked staging copy of a host that serves nothing.
+      url.includes('robots.txt')
+        ? { status: 404 }
+        : url === 'https://staging.x.test/'
+          ? { status: 301, location: 'https://bugs.x.test/' }
+          : { body: sitePage(paragraph('bugs')) },
+    'a redirect to a login page on the same host': (url) =>
+      url.includes('robots.txt')
+        ? { status: 404 }
+        : url === 'https://staging.x.test/'
+          ? { status: 307, location: 'https://staging.x.test/login?callbackUrl=%2F' }
+          : { body: sitePage('x') },
+    'a redirect to the canonical host': (url) =>
+      url.includes('robots.txt')
+        ? { status: 404 }
+        : url.startsWith('https://staging.x.test')
+          ? { status: 301, location: 'https://x.test/' }
+          : { body: sitePage('x') },
+  };
+  for (const [how, routes] of Object.entries(closed)) {
+    const { findings } = await hostRun(routes, { 'staging.x.test': { a: ['198.51.100.9'] } }, ['staging.x.test']);
+    assert.equal(
+      findings.filter((f) => f.id === 'staging-indexable').length, 0,
+      `${how} should silence the check`,
+    );
+  }
+});
+
+test('a staging host that does not resolve is never fetched', async () => {
+  // A name in the log is not a host. Three quarters of what certificate
+  // transparency returns for a large domain stopped existing years ago, and
+  // reporting one of those would be reporting a certificate, not a site.
+  const fetcher = fakeFetcher(() => ({ body: sitePage(paragraph('staging')) }));
+  const { findings } = await hostChecks('https://x.test', fetcher, {
+    certificateNames: async () => ({ source: 'test-log', names: ['staging.x.test'] }),
+    resolveDns: fakeDns({}),
+  });
+  assert.equal(findings.filter((f) => f.id === 'staging-indexable').length, 0);
+  assert.equal(fetcher.calls.filter((u) => u.includes('staging.x.test')).length, 0);
+});
+
+test('another host serving the same site again is reported, once', async () => {
+  const same = sitePage(paragraph('identical'));
+  const { findings } = await hostRun(
+    (url) => (url.includes('robots.txt') ? { status: 404 } : { body: same }),
+    { 'mirror.x.test': { a: ['198.51.100.4'] } },
+    ['mirror.x.test'],
+  );
+  const found = findings.filter((f) => f.id === 'duplicate-host');
+  assert.equal(found.length, 1);
+  assert.equal(found[0].url, 'https://mirror.x.test/');
+});
+
+test('a host serving a different site is not a duplicate', async () => {
+  const { findings } = await hostRun(
+    (url) =>
+      url.includes('robots.txt')
+        ? { status: 404 }
+        : { body: sitePage(paragraph(url.startsWith('https://shop.') ? 'products' : 'articles')) },
+    { 'shop.x.test': { a: ['198.51.100.4'] } },
+    ['shop.x.test'],
+  );
+  assert.equal(findings.filter((f) => f.id === 'duplicate-host').length, 0);
+});
+
+test('a staging host is not also reported as a duplicate', async () => {
+  // One fault gets one finding. A leaked staging copy is a copy by definition,
+  // and saying so twice is the noise this project keeps refusing.
+  const same = sitePage(paragraph('identical'));
+  const { findings } = await hostRun(
+    (url) => (url.includes('robots.txt') ? { status: 404 } : { body: same }),
+    { 'staging.x.test': { a: ['198.51.100.4'] } },
+    ['staging.x.test'],
+  );
+  assert.equal(findings.filter((f) => f.id === 'staging-indexable').length, 1);
+  assert.equal(findings.filter((f) => f.id === 'duplicate-host').length, 0);
+});
+
+test('a certificate log that did not answer says so, and claims nothing', async () => {
+  const { findings, hosts } = await hostChecks('https://x.test', fakeFetcher(() => ({ status: 404 })), {
+    certificateNames: async () => null,
+    resolveDns: fakeDns({}),
+  });
+  assert.deepEqual(findings.map((f) => f.id), ['hosts-not-checked']);
+  assert.equal(findings[0].level, 'info');
+  assert.equal(hosts, null, 'no inventory, rather than an empty one that reads as a clean domain');
+});
+
+test('a sweep that stopped at its cap says how many it did not reach', async () => {
+  const names = Array.from({ length: 12 }, (_, i) => `host-${'x'.repeat(i)}.x.test`);
+  const { findings, hosts } = await hostRun(() => ({ status: 404 }), {}, names, { maxHostChecks: 4 });
+  const capped = findings.find((f) => f.id === 'host-sweep-capped');
+  assert.ok(capped);
+  assert.match(capped.title, /8 hostnames were not looked up/);
+  assert.equal(hosts.capped, 8);
+});
+
+test('a domain with no domain to enumerate is left alone', async () => {
+  // An IP address and a bare hostname have no siblings to ask about, and the
+  // log has nothing to say about either.
+  for (const origin of ['https://127.0.0.1', 'http://localhost:8080']) {
+    const { findings, hosts } = await hostChecks(origin, fakeFetcher(() => ({ status: 404 })), {
+      certificateNames: async () => { throw new Error('should never be asked'); },
+      resolveDns: fakeDns({}),
+    });
+    assert.deepEqual(findings, []);
+    assert.equal(hosts, null);
+  }
+});
+
+test('the inventory reaches the terminal and the Markdown, findings marked', async () => {
+  const { findings, hosts } = await hostRun(
+    (url) => (url.includes('robots.txt') ? { status: 404 } : { body: sitePage(paragraph('staging')) }),
+    { 'staging.x.test': { a: ['198.51.100.9'] }, 'gone.x.test': { cname: 'dead.example.net', status: NXDOMAIN } },
+    ['staging.x.test', 'gone.x.test'],
+  );
+  const meta = { origin: 'https://x.test', pages: 1, requests: 3, ms: 10, hosts };
+
+  const text = terminal(findings, meta, {});
+  assert.match(text, /Hosts on x\.test/);
+  assert.match(text, /staging\.x\.test/);
+  assert.match(text, /CNAME → dead\.example\.net \(gone\)/);
+
+  const md = markdown(findings, meta, {});
+  assert.match(md, /## Hosts on x\.test/);
+  // The hosts a finding is about are the ones bolded, read back out of the
+  // findings rather than recomputed.
+  assert.match(md, /\| \*\*staging\.x\.test\*\* \|/);
+  assert.match(md, /\| \*\*gone\.x\.test\*\* \|/);
+});
+
+test('a run that never asked about the domain shows no host section', async () => {
+  const meta = { origin: 'https://x.test', pages: 1, requests: 1, ms: 10 };
+  assert.ok(!terminal([], meta, {}).includes('Hosts on'));
+  assert.ok(!markdown([], meta, {}).includes('## Hosts on'));
+  assert.ok(!html([], meta, {}).includes('id="hosts"'));
+});
+
+test('the engine says which skipped checks a run could have enabled', () => {
+  // A front end offering "run it again with this" must not parse an English
+  // sentence for a flag name, so the engine names the flag.
+  const score = scoreRun(
+    [{ level: 'warn', id: 'title-long', title: 't', detail: 'd', url: 'https://x.test/a' }],
+    { pages: 1, applicable: { external: false, hosts: false, psi: false, hreflang: false } },
+  );
+  const by = new Map(score.skipped.map((s) => [s.id, s.enabledBy]));
+
+  // Skipped because the run was not asked. One flag away.
+  assert.equal(by.get('external-broken'), '--check-external');
+  assert.equal(by.get('staging-indexable'), '--hosts');
+  assert.equal(by.get('psi-score'), '--psi');
+
+  // Skipped because of what the site is. Nothing to press, and saying
+  // otherwise would offer a button that changes nothing.
+  assert.equal(by.get('hreflang-dead'), undefined);
+  assert.equal(by.get('redirect-dead'), undefined, 'a redirect map is a file only the caller has');
+  assert.equal(by.get('serves-differently'), undefined, '--compare-as needs a second identity');
+});
+
+test('every flag the engine offers to enable is a flag the CLI parses', () => {
+  // The table names flags as text. A renamed flag would leave a front end
+  // offering to run something that no longer exists.
+  const cli = readFileSync(new URL('../bin/seo-audit.mjs', import.meta.url), 'utf8');
+  for (const flag of Object.values(ENABLED_BY)) {
+    assert.ok(cli.includes(`arg === '${flag}'`), `${flag} is offered and the CLI does not parse it`);
+  }
+});
+
+// --- hreflang declared in the sitemap ---------------------------------------
+// Google reads hreflang from the markup or from the sitemap and treats them the
+// same. Only the markup was ever read here, so a site that chose the sitemap
+// was told "No page declares hreflang" — a sentence about the site that was not
+// true of it, printed under the checks that did not apply.
+
+const sitemapWith = (...urls) =>
+  parseSitemap(
+    '<?xml version="1.0" encoding="UTF-8"?>' +
+      '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" ' +
+      'xmlns:xhtml="http://www.w3.org/1999/xhtml">' + urls.join('') + '</urlset>',
+  );
+const xurl = (loc, ...links) => `<url><loc>${loc}</loc>${links.join('')}</url>`;
+const xalt = (lang, href) => `<xhtml:link rel="alternate" hreflang="${lang}" href="${href}"/>`;
+
+test('a sitemap that declares hreflang has it read, and its other links ignored', () => {
+  const { entries } = sitemapWith(
+    xurl('https://x.test/en/',
+      xalt('en', 'https://x.test/en/'),
+      xalt('fr', 'https://x.test/fr/'),
+      '<xhtml:link rel="stylesheet" href="https://x.test/s.css"/>',
+      '<xhtml:link rel="alternate" href="https://x.test/no-lang/"/>'),
+    xurl('https://x.test/plain/'),
+  );
+
+  assert.deepEqual(entries[0].alternates, [
+    { lang: 'en', href: 'https://x.test/en/' },
+    { lang: 'fr', href: 'https://x.test/fr/' },
+  ], 'rel="stylesheet" is not an alternate, and half a declaration is not one');
+  assert.deepEqual(entries[1].alternates, [], 'a url block with none gets none');
+
+  // A generator that made the XHTML namespace the default emits a bare <link>.
+  const bare = parseSitemap(
+    '<urlset><url><loc>https://x.test/en/</loc>' +
+      '<link rel="alternate" hreflang="de" href="https://x.test/de/"/></url></urlset>',
+  );
+  assert.deepEqual(bare.entries[0].alternates, [{ lang: 'de', href: 'https://x.test/de/' }]);
+});
+
+test('the pages a sitemap names get the hreflang it declared for them', () => {
+  const doc = (lang, url) =>
+    ({ ...parseHtml(`<html lang="${lang}"><head></head><body></body></html>`, url), hreflang: [] });
+  const pages = [
+    { url: 'https://x.test/en/', res: { ok: true }, doc: doc('en', 'https://x.test/en/') },
+    { url: 'https://x.test/fr/', res: { ok: true }, doc: doc('fr', 'https://x.test/fr/') },
+  ];
+  const set = [
+    xalt('en', 'https://x.test/en/'),
+    xalt('fr', 'https://x.test/fr/'),
+    xalt('x-default', 'https://x.test/en/'),
+  ];
+  const { entries } = sitemapWith(
+    xurl('https://x.test/en/', ...set),
+    xurl('https://x.test/fr/', ...set),
+  );
+
+  adoptSitemapHreflang(pages, entries);
+  assert.equal(pages[0].doc.hreflang.length, 3, 'en, fr and x-default');
+  assert.equal(pages[0].doc.hreflangFrom, 'sitemap', 'where it came from travels with it');
+
+  // The point of the change: these checks now apply to this site at all.
+  const findings = pages.flatMap((p) => pageChecks(p)).concat(crossPageChecks(pages, {}));
+  assert.deepEqual(findings.filter((x) => x.id.startsWith('hreflang')).map((x) => x.id), [],
+    'a set that is complete and reciprocal is not a finding, wherever it was declared');
+});
+
+test('a page that declares its own hreflang keeps it, and a sitemap set says where to fix it', () => {
+  const declared = parseHtml(
+    '<html lang="en"><head><link rel="alternate" hreflang="en" href="https://x.test/en/">' +
+      '</head><body></body></html>', 'https://x.test/en/');
+  const pages = [{ url: 'https://x.test/en/', res: { ok: true }, doc: declared }];
+  const { entries } = sitemapWith(xurl('https://x.test/en/', xalt('de', 'https://x.test/de/')));
+
+  adoptSitemapHreflang(pages, entries);
+  assert.deepEqual(pages[0].doc.hreflang, [{ lang: 'en', href: 'https://x.test/en/' }],
+    'merging a second set in would invent one neither source declares');
+  assert.equal(pages[0].doc.hreflangFrom, undefined);
+
+  // And when it was adopted, a finding sends somebody to the file that has it.
+  const adopted = {
+    url: 'https://x.test/de/',
+    res: { ok: true },
+    doc: { ...parseHtml('<html lang="de"><head></head><body></body></html>', 'https://x.test/de/'), hreflang: [] },
+  };
+  adoptSitemapHreflang([adopted], sitemapWith(
+    xurl('https://x.test/de/', xalt('en_GB', 'https://x.test/en/')),
+  ).entries);
+  const malformed = pageChecks(adopted).find((x) => x.id === 'hreflang-invalid');
+  assert.ok(malformed, 'a malformed code is still a malformed code');
+  assert.match(malformed.detail, /declared in the sitemap/,
+    'the template it names has no annotation in it — the sitemap does');
+});
+
+// --- links to a place inside a page ------------------------------------------
+// `/guide#installing` still resolves when `installing` is gone: the page loads
+// and the reader is left at the top. Neither page is wrong on its own, which is
+// why it survives a single-page grader and why it is checked across the crawl.
+
+const withBody = (url, body) => ({
+  url,
+  res: { ok: true, status: 200 },
+  doc: parseHtml(`<html lang="en"><head><title>t</title></head><body><main>${body}</main></body></html>`, url),
+});
+
+test('a link to a section that is not there is reported, with the page that links it', () => {
+  const pages = [
+    withBody('https://x.test/guide/', '<h2 id="installing">Installing</h2>'),
+    withBody('https://x.test/start/', '<a href="/guide/#installing">install</a><a href="/guide/#removing">remove</a>'),
+  ];
+  const found = crossPageChecks(pages, {}).filter((x) => x.id === 'fragment-missing');
+  assert.equal(found.length, 1, 'one row for the page doing the linking, not one per link');
+  assert.match(found[0].detail, /#removing/);
+  assert.ok(!found[0].detail.includes('#installing'), 'the link that resolves is not in it');
+  assert.equal(found[0].url, 'https://x.test/start/');
+});
+
+test('a link to a section of the page it is on is checked the same way', () => {
+  const pages = [withBody('https://x.test/p/', '<h2 id="one">One</h2><a href="#one">a</a><a href="#two">b</a>')];
+  const ids = crossPageChecks(pages, {}).filter((x) => x.id === 'fragment-missing');
+  assert.equal(ids.length, 1);
+  assert.match(ids[0].detail, /#two/);
+});
+
+test('nothing is reported where the answer cannot be known', () => {
+  const quiet = (pages) =>
+    assert.deepEqual(crossPageChecks(pages, {}).filter((x) => x.id === 'fragment-missing'), []);
+
+  // Every link resolves.
+  quiet([
+    withBody('https://x.test/guide/', '<h2 id="installing">x</h2>'),
+    withBody('https://x.test/start/', '<a href="/guide/#installing">go</a>'),
+  ]);
+  // The old <a name> form browsers still honour.
+  quiet([
+    withBody('https://x.test/guide/', '<a name="installing"></a>'),
+    withBody('https://x.test/start/', '<a href="/guide/#installing">go</a>'),
+  ]);
+  // A target the crawl never fetched: unknown, not broken.
+  quiet([withBody('https://x.test/start/', '<a href="/never-crawled/#anything">go</a>')]);
+  // A target that declares no ids at all builds them after load — a single-page
+  // app — and its markup cannot answer. Reporting it would cry wolf on a site
+  // where every one of these links works.
+  quiet([
+    withBody('https://x.test/app/', '<p>built after load</p>'),
+    withBody('https://x.test/start/', '<a href="/app/#section">go</a>'),
+  ]);
+  // #top needs no element, a text fragment names words rather than an id, and
+  // another site's anchors are not this crawl's business.
+  quiet([
+    withBody('https://x.test/guide/', '<h2 id="real">x</h2>'),
+    withBody('https://x.test/start/',
+      '<a href="/guide/#top">t</a><a href="/guide/#:~:text=hello">w</a><a href="https://else.test/p#x">e</a>'),
+  ]);
+  // A percent-encoded fragment is resolved against the decoded id, as a browser
+  // does, so an accented heading is not reported as missing.
+  quiet([
+    withBody('https://x.test/guide/', '<h2 id="caf\u00e9">x</h2>'),
+    withBody('https://x.test/start/', '<a href="/guide/#caf%C3%A9">go</a>'),
+  ]);
+});
+
+// An image sitemap in the other standard shape — one entry per page, its photos inside — lists pages the page
+// sitemap already lists. Seen on an EmDash site (sitemap-pages.xml + sitemap/media.xml): the pages were crawled twice
+// and each was reported as a duplicate title, description and content of itself.
+const IMG = 'xmlns:image="http://www.google.com/schemas/sitemap-image/1.1"';
+const smUrlset = (entries) => `<?xml version="1.0"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" ${IMG}>${entries.join('')}</urlset>`;
+const smPage = (loc, extra = '') => `<url><loc>${loc}</loc>${extra}</url>`;
+const smPic = (src) => `<image:image><image:loc>${src}</image:loc></image:image>`;
+
+test('parseSitemap marks image and video entries', () => {
+  const { entries } = parseSitemap(smUrlset([smPage('https://x.test/', smPic('https://x.test/a.jpg')), smPage('https://x.test/b/')]));
+  assert.deepEqual(entries.map((e) => e.media), [true, false]);
+  assert.deepEqual(parseSitemap(smUrlset([smPage('https://x.test/', smPic('https://x.test/a.jpg'))])).urls, ['https://x.test/'], 'image:loc is not a page');
+});
+
+test('a page listed in a page sitemap and an image sitemap is crawled once and is not a duplicate listing', async () => {
+  const files = {
+    'https://x.test/robots.txt': 'Sitemap: https://x.test/sitemap.xml',
+    'https://x.test/sitemap.xml': '<sitemapindex><sitemap><loc>https://x.test/pages.xml</loc></sitemap><sitemap><loc>https://x.test/media.xml</loc></sitemap></sitemapindex>',
+    'https://x.test/pages.xml': smUrlset([smPage('https://x.test/', '<lastmod>2026-11-01</lastmod>'), smPage('https://x.test/about/', '<lastmod>2026-11-02</lastmod>'), smPage('https://x.test/faq/')]),
+    'https://x.test/media.xml': smUrlset([smPage('https://x.test/', smPic('https://x.test/1.webp') + smPic('https://x.test/2.webp')), smPage('https://x.test/about/', smPic('https://x.test/3.webp'))]),
+  };
+  const res = (url) => (files[url] ? { ok: true, status: 200, body: files[url] } : { ok: false, status: 404, body: '' });
+  const fetcher = { get: async (url) => res(url), chain: async (url) => ({ final: res(url) }) };
+  const found = await discover('https://x.test', fetcher);
+  assert.deepEqual(found.urls, ['https://x.test/', 'https://x.test/about/', 'https://x.test/faq/']);
+  assert.equal(found.entries.find((e) => e.loc === 'https://x.test/').lastmod, '2026-11-01', 'the dated entry wins over the image entry');
+  const dupes = sitemapChecks(found.entries, found.source, Date.parse('2026-11-23'), found.files).filter((x) => x.id === 'sitemap-duplicate-url');
+  assert.equal(dupes.length, 0);
+});
+
+test('a post sitemap that carries images is still a list of pages: a post also in another file is reported', () => {
+  const file = (url, locs, mediaOnly) => ({ url, urls: locs.length, bytes: 100, locs, mediaOnly });
+  const dupes = (files) => sitemapChecks([], 'https://x.test/sitemap.xml', Date.parse('2026-06-01'), files).filter((x) => x.id === 'sitemap-duplicate-url');
+  // Every post has an image (Yoast), and only one of them is also in the category sitemap.
+  assert.equal(dupes([file('https://x.test/post-sitemap.xml', ['https://x.test/p1/', 'https://x.test/p2/'], true), file('https://x.test/category-sitemap.xml', ['https://x.test/p1/'], false)]).length, 1);
+  // The image sitemap shape: every entry has media and every page is in the page sitemap.
+  assert.equal(dupes([file('https://x.test/pages.xml', ['https://x.test/', 'https://x.test/a/'], false), file('https://x.test/media.xml', ['https://x.test/'], true)]).length, 0);
 });

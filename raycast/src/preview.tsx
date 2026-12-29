@@ -19,9 +19,10 @@ import {
 
 // The engine itself. Not a copy of it, not a description of it — the same
 // module `bin/seo-audit.mjs` and `worker/index.mjs` import.
-import { preview, type Plan } from "../lib/engine";
+import { preview, type Plan } from "./engine";
 import { Report as AuditReport } from "./audit";
 import { crawlOptions, normalise, previewRows } from "../lib/present.mjs";
+import { preferences } from "./keys";
 
 const TONE: Record<string, { icon: Icon; tint: Color }> = {
   error: { icon: Icon.XMarkCircle, tint: Color.Red },
@@ -132,7 +133,7 @@ export default function Command() {
                     // it.
                     title="Open Extension Preferences"
                     icon={Icon.Gear}
-                    shortcut={{ modifiers: ["cmd"], key: "," }}
+                    shortcut={preferences}
                     onAction={openExtensionPreferences}
                   />
                   <Action.CopyToClipboard

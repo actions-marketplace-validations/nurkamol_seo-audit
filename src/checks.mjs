@@ -14,6 +14,8 @@ import { linkGraph, key as graphKey } from './graph.mjs';
 
 import { attr, bodyKind, stripMarkupInAttributes } from './parse.mjs';
 import { cluster } from './dupes.mjs';
+import { plural, slowerAdvice } from './text.mjs';
+import { throttled } from './http.mjs';
 
 // Defaults, overridable per site under `limits` in the config file. A
 // documentation site and a shop disagree about what "thin" means, and the tool
@@ -122,7 +124,7 @@ export function paginatedCanonical(url, canonical) {
 // "Get started", "Book now" and "Download the guide" are not on it — they say
 // something about the destination, and a list that grows opinions instead of
 // facts becomes a list that argues with people.
-const GENERIC_ANCHORS = new Set([
+export const GENERIC_ANCHORS = new Set([
   'read more', 'read the rest', 'continue reading', 'more', 'more info',
   'more information', 'learn more', 'find out more', 'click here', 'click',
   'here', 'this', 'this page', 'this link', 'link', 'view', 'view more',
@@ -155,7 +157,7 @@ const ASSET_FILE =
 // existence of a table. A real collision is two or three pages.
 const AMBIGUOUS_CEILING = 5;
 
-const anchorPhrase = (name) =>
+export const anchorPhrase = (name) =>
   (name ?? '')
     .toLowerCase()
     .replace(/[^\p{L}\p{N}\s]/gu, ' ')
@@ -163,6 +165,18 @@ const anchorPhrase = (name) =>
     .trim();
 
 // --- hreflang ---------------------------------------------------------------
+
+/** A sentence naming where a page's hreflang was declared, or nothing.
+ *
+ *  Only when it was not the page itself. `adoptSitemapHreflang()` in audit.mjs
+ *  gives a page the alternates its sitemap declared for it, because Google
+ *  reads both; a finding that then sends somebody to a template with no
+ *  annotation in it would be a correct finding with the wrong address on it. */
+export const hreflangSource = (doc) =>
+  doc?.hreflangFrom === 'sitemap'
+    ? ' This set is declared in the sitemap rather than in the page, so that is the file to fix.'
+    : '';
+
 // A language, optionally a script, optionally a region, joined by hyphens:
 // en, en-GB, zh-Hant, zh-Hant-TW, en-419. Case is not significant to Google.
 // Only the shape is checked, not whether the codes exist — that would mean
@@ -254,10 +268,28 @@ export function pageChecks(page, limits = DEFAULT_LIMITS) {
   // A rate limit is the server describing the crawl, not the page. Reported at
   // info and never as a page that failed, because those two look identical in
   // a report and only one of them is the site's problem.
-  if (res.status === 429) {
+  // Bot protection answering instead of the page. The same reasoning as a rate
+  // limit, and more so: visitors and Google are served this page normally, so
+  // "did not return 200" would be a sentence about the site that is false.
+  if (res.blocked) {
+    out.push(f('info', 'crawler-blocked', 'Page was not checked — bot protection refused the crawler',
+      `HTTP ${res.status} and ${res.blocked === 'challenge'
+        ? 'a challenge asking the client to prove it is a browser'
+        : 'a refusal'} instead of the page. Nothing on it was read, so its absence from the rest of this ` +
+        'report means nothing either. If the site is yours, its bot protection can usually be told to let an ' +
+        'audit through — on Shopify that is a crawler signature, under Online Store → Preferences → Crawler ' +
+        'access.', url));
+    return out;
+  }
+  if (throttled(res)) {
     out.push(f('info', 'rate-limited', 'Page was not checked — the server is rate limiting',
-      'HTTP 429, after retries and a slower crawl. Nothing on this page was read, so its absence from ' +
-        'the rest of this report means nothing either. Run again with a lower --concurrency.', url));
+      res.gaveUp
+        ? 'Not asked: the host had refused the crawl several times in a row, so it stopped asking rather ' +
+          'than wait out a limit that was not lifting. Nothing on this page was read, so its absence from ' +
+          'the rest of this report means nothing either.'
+        : `HTTP ${res.status}, after waiting as long as the server asked and crawling one page at a time. ` +
+          'Nothing on this page was read, so its absence from the rest of this report means nothing either.',
+      url));
     return out;
   }
   if (!res.ok) {
@@ -484,12 +516,16 @@ export function pageChecks(page, limits = DEFAULT_LIMITS) {
   // from the page alone is whether the annotation is well formed and whether
   // the page agrees with it about what the page is.
   if (doc.hreflang.length) {
+    // Where the set was declared, when it was not the page. Somebody sent to
+    // fix a malformed code should not be reading a template that never had one
+    // in it — the line to edit is in the sitemap.
+    const where = hreflangSource(doc);
     const malformed = doc.hreflang.filter((alt) => !isLanguageTag(alt.lang));
     for (const alt of malformed) {
       out.push(f('error', 'hreflang-invalid', `Malformed hreflang code: "${alt.lang}"`,
         'Google ignores an annotation it cannot parse, so this version is invisible to it. The form is ' +
           'a language, optionally a script and a region, joined by hyphens — en, en-GB, zh-Hant-TW. ' +
-          'An underscore instead of a hyphen is the usual cause.', url));
+          'An underscore instead of a hyphen is the usual cause.' + where, url));
     }
 
     // Every version has to list itself alongside the others, or the set is
@@ -498,14 +534,15 @@ export function pageChecks(page, limits = DEFAULT_LIMITS) {
     if (!self) {
       out.push(f('warn', 'hreflang-no-self', 'hreflang does not list this page',
         `It points at ${doc.hreflang.map((a) => a.lang).join(', ')} but never at itself. A version that ` +
-          'omits its own self-reference leaves the set incomplete.', url));
+          'omits its own self-reference leaves the set incomplete.' + where, url));
     } else if (doc.lang && primaryLanguage(self.lang) !== primaryLanguage(doc.lang)) {
       // The page's two statements about its own language, disagreeing. This is
       // only ever visible on a translated page, which is the kind of page a
       // homepage grader never opens.
       out.push(f('warn', 'hreflang-lang-mismatch', 'The page disagrees with its own hreflang about its language',
         `<html lang="${doc.lang}"> but hreflang calls this page "${self.lang}". Google reads both, and one ` +
-          'of them is wrong — usually a template that hardcodes lang while the annotation is generated.', url));
+          'of them is wrong — usually a template that hardcodes lang while the annotation is generated.' + where,
+        url));
     }
   }
 
@@ -602,7 +639,7 @@ export function pageChecks(page, limits = DEFAULT_LIMITS) {
     // An <img> can have no src either — a lazy-loading placeholder, or markup
     // waiting on JavaScript. Saying "First: null" helped nobody find it.
     const where = noAlt[0].src ?? 'an <img> with no src attribute either';
-    out.push(f('error', 'img-alt', `${noAlt.length} image(s) with no alt attribute`,
+    out.push(f('error', 'img-alt', `${plural(noAlt.length, 'image')} with no alt attribute`,
       `First: ${where}. Decorative images need alt="" — the attribute must exist either way.`, url));
   }
   // Alt text that exists but says nothing. alt="" is deliberate and correct for
@@ -613,13 +650,13 @@ export function pageChecks(page, limits = DEFAULT_LIMITS) {
 
   const filename = described.filter((i) => ALT_FILENAME.test(i.alt.trim()) || ALT_SERIAL.test(i.alt.trim()));
   if (filename.length) {
-    out.push(f('warn', 'img-alt-filename', `${filename.length} image(s) with a filename as alt text`,
+    out.push(f('warn', 'img-alt-filename', `${plural(filename.length, 'image')} with a filename as alt text`,
       `First: alt="${filename[0].alt}" on ${filename[0].src}. That is what a CMS fills in when nobody typed anything — it describes the file, not the picture.`, url));
   }
 
   const placeholder = described.filter((i) => ALT_PLACEHOLDER.has(norm(i)));
   if (placeholder.length) {
-    out.push(f('warn', 'img-alt-placeholder', `${placeholder.length} image(s) with placeholder alt text`,
+    out.push(f('warn', 'img-alt-placeholder', `${plural(placeholder.length, 'image')} with placeholder alt text`,
       `First: alt="${placeholder[0].alt}" on ${placeholder[0].src}. It names the medium, not the content — a screen reader already announces "image" before reading it.`, url));
   }
 
@@ -645,7 +682,7 @@ export function pageChecks(page, limits = DEFAULT_LIMITS) {
     (i) => i.title && i.alt && i.title.trim() === i.alt.trim(),
   );
   if (titledSameAsAlt.length) {
-    out.push(f('info', 'img-title-duplicates-alt', `${titledSameAsAlt.length} image(s) repeat the alt text as a title`,
+    out.push(f('info', 'img-title-duplicates-alt', `${plural(titledSameAsAlt.length, 'image')} repeat the alt text as a title`,
       `First: "${titledSameAsAlt[0].title}" on ${titledSameAsAlt[0].src}. One field filling both is the usual ` +
         'cause. It adds nothing for a sighted visitor and a screen reader that surfaces both reads it twice.', url));
   }
@@ -654,7 +691,7 @@ export function pageChecks(page, limits = DEFAULT_LIMITS) {
     (i) => i.title && (i.alt === '' || decorativeByRole(i)),
   );
   if (titledDecorative.length) {
-    out.push(f('info', 'img-title-on-decorative', `${titledDecorative.length} decorative image(s) carry a title`,
+    out.push(f('info', 'img-title-on-decorative', `${plural(titledDecorative.length, 'decorative image')} carry a title`,
       `First: "${titledDecorative[0].title}" on ${titledDecorative[0].src}. The markup declares the image ` +
         'decorative and then attaches a tooltip to it — one of the two is wrong.', url));
   }
@@ -672,7 +709,7 @@ export function pageChecks(page, limits = DEFAULT_LIMITS) {
     (i) => /^lazy$/i.test(i.loading ?? '') && /^high$/i.test(i.fetchpriority ?? ''),
   );
   if (hurriedAndDeferred.length) {
-    out.push(f('info', 'img-lazy-priority', `${hurriedAndDeferred.length} image(s) are both deferred and prioritised`,
+    out.push(f('info', 'img-lazy-priority', `${plural(hurriedAndDeferred.length, 'image')} are both deferred and prioritised`,
       `First: ${hurriedAndDeferred[0].src}. loading="lazy" and fetchpriority="high" on one element ask ` +
         'for opposite things, and lazy decides when the request happens. If this is the image the page ' +
         'is judged on, drop the lazy; if it is not, drop the priority.', url));
@@ -680,18 +717,18 @@ export function pageChecks(page, limits = DEFAULT_LIMITS) {
 
   const longAlt = described.filter((i) => i.alt.length > ALT_MAX);
   if (longAlt.length) {
-    out.push(f('info', 'img-alt-long', `${longAlt.length} image(s) with very long alt text`,
+    out.push(f('info', 'img-alt-long', `${plural(longAlt.length, 'image')} with very long alt text`,
       `First: ${longAlt[0].alt.length} chars on ${longAlt[0].src}. Alt is read in one breath, with no way to skim — a description this long belongs in the page text, where everyone gets it.`, url));
   }
 
   const noDim = doc.images.filter((i) => i.src && (!i.width || !i.height));
   if (noDim.length) {
-    out.push(f('warn', 'img-dimensions', `${noDim.length} image(s) without width/height`,
+    out.push(f('warn', 'img-dimensions', `${plural(noDim.length, 'image')} without width/height`,
       `First: ${noDim[0].src}. Without them the page reflows as images arrive (layout shift).`, url));
   }
   const noSrcset = doc.images.filter((i) => i.src && !i.srcset && !i.inPicture && !/\.svg($|\?)/i.test(i.src));
   if (noSrcset.length) {
-    out.push(f('info', 'img-srcset', `${noSrcset.length} image(s) served at one size`,
+    out.push(f('info', 'img-srcset', `${plural(noSrcset.length, 'image')} served at one size`,
       `First: ${noSrcset[0].src}. A phone downloads the desktop file.`, url));
   }
 
@@ -705,7 +742,7 @@ export function pageChecks(page, limits = DEFAULT_LIMITS) {
   // crawled — so a note, not a complaint.
   const nofollowed = doc.links.nofollowInternal ?? [];
   if (nofollowed.length) {
-    out.push(f('info', 'internal-nofollow', `${nofollowed.length} internal link(s) marked nofollow`,
+    out.push(f('info', 'internal-nofollow', `${plural(nofollowed.length, 'internal link')} marked nofollow`,
       `First: ${nofollowed.slice(0, 3).join(', ')}. Fair for a login or a filter nobody should crawl; ` +
         'on an ordinary page it withholds a path through your own site for no gain.', url));
   }
@@ -853,8 +890,15 @@ export function sitemapChecks(entries, source, now = Date.now(), files = []) {
   // image — wordpress.org's image-sitemap-1.xml has 681 entries for 28 pages,
   // repeating `/` more than forty times. A file whose locs are mostly repeats
   // is not listing pages, so it is not compared.
+  //
+  // The other image-sitemap shape is one entry per page with its images inside (`<image:image>` in every entry),
+  // repeating pages a page sitemap already lists. It is recognised by both at once — every entry carries media and
+  // every page is listed in another file — because an ordinary post sitemap carries images too (Yoast) and is a list
+  // of pages in its own right.
+  const elsewhere = (file) => (file.locs ?? []).every((loc) => files.some((other) => other !== file && (other.locs ?? []).includes(loc)));
   const listsPages = (file) => {
     const locs = file.locs ?? [];
+    if (file.mediaOnly && locs.length && elsewhere(file)) return false;
     return locs.length < 2 || new Set(locs).size > locs.length / 2;
   };
 
@@ -874,7 +918,7 @@ export function sitemapChecks(entries, source, now = Date.now(), files = []) {
   });
   if (listedTwice.length) {
     const [loc, inFiles] = listedTwice[0];
-    out.push(f('info', 'sitemap-duplicate-url', `${listedTwice.length} URL(s) are listed more than once`,
+    out.push(f('info', 'sitemap-duplicate-url', `${plural(listedTwice.length, 'URL')} are listed more than once`,
       `First: ${loc}${inFiles.size > 1 ? `, in ${[...inFiles].join(' and ')}` : ' — twice in one file'}. ` +
         'A sitemap is a list of the pages you want indexed, and listing one twice says nothing extra ' +
         'while making the file harder to trust.', source ?? loc));
@@ -897,7 +941,7 @@ export function sitemapChecks(entries, source, now = Date.now(), files = []) {
     return Number.isFinite(at) && at > now + DAY;
   });
   if (future.length) {
-    out.push(f('warn', 'sitemap-lastmod-future', `${future.length} page(s) claim a lastmod in the future`,
+    out.push(f('warn', 'sitemap-lastmod-future', `${plural(future.length, 'page')} claim a lastmod in the future`,
       `First: ${future[0].loc} says ${future[0].lastmod}. A date that has not happened yet is not a ` +
         'signal a crawler can use, and it is usually a timezone or a scheduling bug in the generator.', source));
   }
@@ -920,6 +964,9 @@ export function crossPageChecks(pages, opts = {}) {
   const LIMITS = { ...DEFAULT_LIMITS, ...(opts.limits ?? {}) };
   const out = [];
   const live = pages.filter((p) => p.doc && p.res.ok);
+  // Pages the server would not hand over — rate limited, or answered by bot
+  // protection. Advice about a refused crawl is only given when there was one.
+  const refusedPages = pages.filter((p) => p.res?.status === 429 || p.res?.blocked).length;
 
   const groupBy = (key) => {
     const map = new Map();
@@ -975,7 +1022,7 @@ export function crossPageChecks(pages, opts = {}) {
   const uncomparable = live.filter((p) => !p.doc.fingerprint).length;
   if (uncomparable > 0 && live.length > 1) {
     out.push(f('info', 'duplicate-content-not-checked',
-      `${uncomparable} page(s) were not compared for duplicate content`,
+      `${plural(uncomparable, 'page')} were not compared for duplicate content`,
       'Content is compared inside <main> or <article>. Without one of those the text of a page is ' +
         'the whole document, navigation and footer included, and every page of a small site would ' +
         'look like a copy of every other. Pages under about a hundred words are skipped for the ' +
@@ -997,7 +1044,7 @@ export function crossPageChecks(pages, opts = {}) {
   const unfetched = pages.length - live.length;
   const partial =
     opts.truncated > 0
-      ? `the crawl stopped ${opts.truncated} page(s) short of the whole site`
+      ? `the crawl stopped ${plural(opts.truncated, 'page')} short of the whole site`
       : unfetched > pages.length * 0.1
         ? `${unfetched} of ${pages.length} crawled pages did not load`
         : null;
@@ -1012,7 +1059,14 @@ export function crossPageChecks(pages, opts = {}) {
     out.push(f('info', 'orphan-check-skipped', 'Orphan pages were not looked for',
       `A page is an orphan when nothing on the site links to it, and ${partial} — so the links that ` +
         'would prove otherwise may simply not have been read. Every page in a fragment of a site looks ' +
-        'unlinked. Raise --limit, or lower --concurrency if the pages were refused, and run it again.',
+        'unlinked. Raise --limit to read more of it.' +
+        // Only when it happened. Advice about refused pages on a run where none
+        // were refused told a store that had just signed its crawl to go and
+        // get a signature.
+        (refusedPages
+          ? ` ${plural(refusedPages, 'page was', 'pages were')} refused as well. ` +
+            slowerAdvice(opts.platform, { signed: opts.signed })
+          : ''),
       anchorUrl));
   }
   // One graph, built once, read by the orphan check below, by click depth
@@ -1148,7 +1202,7 @@ export function crossPageChecks(pages, opts = {}) {
   for (const [href, pages] of namelessTargets.slice(0, 10)) {
     out.push(f('warn', 'link-no-text', 'Link with nothing to read',
       `${href} is linked with no text, no image alt, no aria-label and no title, from ` +
-        `${pages.length} page(s): ${pages.slice(0, 3).join(', ')}. Google is told the page exists and ` +
+        `${plural(pages.length, 'page')}: ${pages.slice(0, 3).join(', ')}. Google is told the page exists and ` +
         'nothing about it, and a screen reader announces the URL instead of a description.',
       pages[0]));
   }
@@ -1171,7 +1225,7 @@ export function crossPageChecks(pages, opts = {}) {
     const names = inbound.get(withoutSlash(p.url));
     const shown = [...new Set(names.map((n) => `"${n}"`))].slice(0, 3).join(', ');
     out.push(f('info', 'anchor-generic', 'Every link to this page says the same empty thing',
-      `${names.length} link(s) point here and all of them read ${shown}. Anchor text is the one ` +
+      `${plural(names.length, 'link')} point here and all of them read ${shown}. Anchor text is the one ` +
         'description of a page that comes from somewhere other than the page itself, and this one has ' +
         'none — the words say what to do, not what is there.', p.url));
   }
@@ -1258,9 +1312,41 @@ export function crossPageChecks(pages, opts = {}) {
     if (!hasDefault) {
       out.push(f('info', 'hreflang-no-x-default', 'No x-default in the hreflang set',
         `${translated.length} pages declare alternates and none names an x-default — the version to serve ` +
-          'a visitor whose language matches none of the others. Usually the English or the country selector.',
+          'a visitor whose language matches none of the others. Usually the English or the country selector.'
+          + hreflangSource(translated[0].doc),
         translated[0].url));
     }
+  }
+
+  // --- links to a place inside a page ---------------------------------------
+  // `/guide#installing` resolves perfectly when `installing` is gone: the
+  // browser loads the page and silently stays at the top. Nothing on either
+  // page is wrong on its own, which is why it survives — it is only visible to
+  // something holding the link and the target at the same time, and a renamed
+  // heading breaks every link to it across the site at once.
+  //
+  // Two guards against crying wolf, because a false positive here would be
+  // easy. A target outside the crawl cannot be judged at all. A target that
+  // declares no ids whatsoever is a page whose anchors are built after load —
+  // single-page apps do this — and its ids cannot be read from the markup, so
+  // no link into it is reported either.
+  const docFor = new Map(live.map((p) => [p.url.replace(/\/$/, ''), p.doc]));
+  for (const p of live) {
+    const missing = [];
+    for (const link of p.doc.links?.fragments ?? []) {
+      const target = docFor.get(link.to.replace(/\/$/, ''));
+      if (!target || !target.anchorIds?.length) continue;
+      if (target.anchorIds.includes(link.id)) continue;
+      const where = link.to.replace(/\/$/, '') === p.url.replace(/\/$/, '') ? '' : link.to;
+      missing.push(`${where}#${link.id}`);
+    }
+    if (!missing.length) continue;
+    const shown = [...new Set(missing)].slice(0, 3).join(', ');
+    out.push(f('warn', 'fragment-missing',
+      `${plural(missing.length, 'link')} to a section that is not there`,
+      `${shown}${missing.length > 3 ? `, and ${missing.length - 3} more` : ''} — the page loads and the ` +
+        'reader is left at the top of it. Usually a heading that was renamed, or an id a template stopped ' +
+        'emitting; the link keeps working well enough to go unnoticed.', p.url));
   }
 
   // hreflang has to point both ways, or Google ignores the pair.
@@ -1275,7 +1361,8 @@ export function crossPageChecks(pages, opts = {}) {
       );
       if (!returns) {
         out.push(f('error', 'hreflang-one-way', 'hreflang is not reciprocal',
-          `${p.url} → ${alt.href} (${alt.lang}), but the target does not link back. Google drops one-way pairs.`, p.url));
+          `${p.url} → ${alt.href} (${alt.lang}), but the target does not link back. Google drops one-way pairs.`
+            + hreflangSource(p.doc), p.url));
       }
     }
   }

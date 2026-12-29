@@ -140,30 +140,109 @@ private struct Detail: View {
             if release.version != updates.current {
                 VStack(alignment: .leading, spacing: 10) {
                     Divider()
-                    let command = updates.command(for: release)
-                    Text(command)
-                        .font(.system(size: 11, design: .monospaced))
-                        .textSelection(.enabled)
-                        .padding(10)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .glassEffect(.regular, in: .rect(cornerRadius: Radius.control))
+                    // Absent for an older release: Homebrew has one cask and it
+                    // tracks the latest, so it can move forward and not back.
+                    if let command = updates.command(for: release) {
+                        Text(command)
+                            .font(.system(size: 11, design: .monospaced))
+                            .textSelection(.enabled)
+                            .padding(10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .glassEffect(.regular, in: .rect(cornerRadius: Radius.control))
+                    }
 
                     HStack(spacing: 10) {
-                        Button {
-                            updates.runInTerminal(command)
-                        } label: {
-                            Label(updates.current < release.version ? "Update" : "Downgrade",
-                                  systemImage: updates.current < release.version ? "arrow.up" : "arrow.down")
-                        }
-                        .buttonStyle(.glass)
+                        // The zip route reports through `downloadState`, and
+                        // this sheet used to render only `upgradeState` — so
+                        // pressing **Download** on an older release started a
+                        // download whose progress, failure and finish were all
+                        // invisible here, and the button read as dead. Homebrew
+                        // upgrades were fine because those go through
+                        // `upgradeState`, which is why only *downgrades* looked
+                        // broken.
+                        if case .downloading(let fraction, _, _) = updates.downloadState {
+                            Group {
+                                if let fraction { ProgressView(value: min(max(fraction, 0), 1)) }
+                                else { ProgressView() }
+                            }
+                            .frame(width: 120)
+                            Text("Downloading…").font(.caption).foregroundStyle(.secondary)
+                        } else if case .unpacking = updates.downloadState {
+                            ProgressView().controlSize(.small)
+                            Text("Unpacking…").font(.caption).foregroundStyle(.secondary)
+                        } else if case .ready(let app) = updates.downloadState {
+                            // Shown rather than installed: the last step is a
+                            // drag somebody makes deliberately, which is also
+                            // where macOS asks whether they meant to replace a
+                            // running application.
+                            Label("Downloaded", systemImage: "checkmark.circle.fill")
+                                .foregroundStyle(.green)
+                                .font(.callout)
+                            Button("Show in Finder") { updates.reveal(app) }
+                                .buttonStyle(.glassProminent)
+                        } else {
+                        switch updates.upgradeState {
+                        case .running(let line):
+                            ProgressView().controlSize(.small)
+                            Text(line)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        case .done:
+                            Label("Installed", systemImage: "checkmark.circle.fill")
+                                .foregroundStyle(.green)
+                                .font(.callout)
+                            Button("Relaunch") { updates.relaunch() }.buttonStyle(.glassProminent)
+                        default:
+                            if let command = updates.command(for: release) {
+                                Button {
+                                    Task { await updates.upgrade(release) }
+                                } label: {
+                                    Label("Update", systemImage: "arrow.up")
+                                }
+                                .buttonStyle(.glass)
 
-                        Button("Copy command") { updates.copy(command) }.buttonStyle(.glass)
+                                Button("Run in Terminal") { updates.runInTerminal(command) }.buttonStyle(.glass)
+                                Button("Copy") { updates.copy(command) }.buttonStyle(.glass)
+                            } else {
+                                // An older release: the zip is the only route,
+                                // and it works for any version.
+                                Button {
+                                    Task { await updates.download(release) }
+                                } label: {
+                                    Label("Download \(release.version.description)", systemImage: "arrow.down")
+                                }
+                                .buttonStyle(.glass)
+                            }
+                        }
+                        }
                         Spacer(minLength: 0)
                         Button("Release notes") { updates.open(release) }.buttonStyle(.glass)
                     }
 
-                    // Said plainly rather than buried: this app does not replace
-                    // itself, and the reason is that it cannot do it safely.
+                    // Both routes can fail and each keeps its own reason, so
+                    // both are read. A download that failed silently is what
+                    // made this look like a button that did nothing.
+                    if case .failed(let why) = updates.downloadState {
+                        Text(why)
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    if case .failed(let why) = updates.upgradeState {
+                        Text(why)
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    // Said plainly rather than buried: Homebrew does the
+                    // replacing, and this runs it rather than replacing the
+                    // bundle behind its back.
                     Text(note)
                         .font(.caption2)
                         .foregroundStyle(.tertiary)
@@ -184,7 +263,9 @@ private struct Detail: View {
     private var note: String {
         switch updates.install {
         case .homebrew:
-            "Homebrew verifies the download's checksum before replacing anything. The app will quit while it does."
+            "Homebrew runs here rather than in Terminal, and it verifies the download against the checksum the "
+            + "build wrote before replacing anything. Relaunching afterwards is what makes the new version the "
+            + "one on screen."
         case .elsewhere:
             "This copy was not installed by Homebrew. `brew install --cask nurkamol/seo-audit/seo-audit` takes it "
             + "over, or use the release notes to download it by hand — this app will not replace itself, because "

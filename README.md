@@ -14,6 +14,8 @@
 <p align="center">
   <a href="https://github.com/marketplace/actions/full-site-seo-audit"><img src="https://img.shields.io/badge/GitHub%20Marketplace-Full--site%20SEO%20Audit-f97316?logo=github&logoColor=white" alt="GitHub Marketplace"></a>
   <a href="https://github.com/nurkamol/seo-audit/actions/workflows/test.yml"><img src="https://github.com/nurkamol/seo-audit/actions/workflows/test.yml/badge.svg" alt="tests"></a>
+  <a href="https://github.com/nurkamol/seo-audit/releases/latest"><img src="https://img.shields.io/badge/Download-macOS%20app-0a0a0a?logo=apple&logoColor=white" alt="Download the macOS app"></a>
+  <a href="https://www.npmjs.com/package/@nurkamol/seo-audit"><img src="https://img.shields.io/npm/v/@nurkamol/seo-audit?color=cb3837&logo=npm&logoColor=white&label=npm" alt="npm"></a>
   <a href="https://github.com/nurkamol/seo-audit/releases"><img src="https://img.shields.io/github/v/release/nurkamol/seo-audit?color=f97316" alt="release"></a>
   <img src="https://img.shields.io/badge/node-%E2%89%A518-3c873a" alt="node >= 18">
   <img src="https://img.shields.io/badge/dependencies-0-brightgreen" alt="zero dependencies">
@@ -203,7 +205,62 @@ brew install --cask seo-audit
 ./mac/build.sh --run
 ```
 
-<p align="center"><img src="docs/shots/app.png" alt="The macOS app showing a report: 25 pages, 171 findings, 55 things to change" width="820"></p>
+<p align="center"><img src="docs/shots/app.png" alt="The macOS app showing a real audit of astro.build: 60 pages, 232 findings, 37 things to change, scored 87 out of 100" width="820"></p>
+
+<p align="center"><em>A real run against astro.build — and the one error at the top is a link to a page that does not exist, which is the bug this tool was written to catch.</em></p>
+
+<p align="center"><img src="docs/shots/compare.png" alt="The compare sheet: docs.astro.build against astro.build, showing the 26 findings that appeared" width="820"></p>
+
+<p align="center"><em>Compare two runs: a site against itself last week, or one property against another. Different hosts are matched by path.</em></p>
+
+#### If you downloaded the zip instead: "SEO Audit is damaged and can't be opened"
+
+It is not damaged. The app is **ad-hoc signed** rather than notarised, because
+notarising needs a paid Apple Developer account this project does not have.
+macOS puts a `com.apple.quarantine` flag on anything a browser downloads, and
+for an app without a notarisation ticket Gatekeeper refuses it — with a message
+that says "damaged" and offers to move it to the Trash, which reads exactly like
+malware and is the single most confusing thing about installing this.
+
+**`brew install --cask seo-audit` does not have this problem.** Homebrew checks
+the download against a checksum written by the build that produced it, then
+clears the flag for you. That is the recommended route, and the rest of this
+section is for people who would rather not use Homebrew.
+
+If you downloaded the zip by hand, verify it first. Every release attaches a
+`SHA256SUMS.txt` covering all four downloads, and lists the same checksums in
+its notes — save it next to the file and:
+
+```bash
+shasum -a 256 --ignore-missing -c SHA256SUMS.txt
+```
+
+`--ignore-missing` because you almost certainly downloaded one of the four, not
+all of them. The same command verifies the `.deb`, the `.AppImage` and the
+`setup.exe`, which matters most on Windows, where the advice for SmartScreen is
+otherwise just "run it anyway".
+
+Then, once it matches, clear the flag:
+
+```bash
+xattr -dr com.apple.quarantine "/Applications/SEO Audit.app"
+```
+
+No `sudo`: the app is yours, in a directory you can write to, and the command
+works as you. If it ever answers `Operation not permitted`, the copy is owned by
+another user — `sudo xattr -dr com.apple.quarantine "/Applications/SEO Audit.app"`
+is the fallback, but reach for it second, not first.
+
+This is exactly what right-click → **Open** does in the Finder, minus the
+dialog. Do it because the checksum matched, not because a README said to — the
+same command on a file you have not checked is how people get hurt.
+
+Or avoid the question entirely and build it yourself, which produces a signature
+your own machine already trusts:
+
+```bash
+./mac/build.sh --run
+```
 
 SwiftUI throughout, Liquid Glass, and the report drawn natively: cause cards
 that expand into the pages they affect, filtering, search, and export as PDF,
@@ -222,13 +279,17 @@ change to anything above it.
 ```
 Preview a Site     how big is this, and is it the right one — ~1s, 3 requests
 Audit a Site       crawl it and list what to change, worst first
-Recent Reports     runs the macOS app has already kept
+Recent Reports     runs the desktop app has already kept
 ```
 
-`raycast/` is a Raycast extension that imports the engine the same way the
-Worker does — `import { preview } from "../../src/audit.mjs"` — so it
-re-implements nothing and its reports match the terminal's. Raycast runs Node,
-so unlike the hosted version the certificate checks work there.
+`raycast/` is a Raycast extension for macOS and Windows. It imports the engine
+as the published `@nurkamol/seo-audit` package, so it re-implements nothing and
+its reports match the terminal's. Raycast runs Node, so unlike the hosted
+version the certificate checks work there.
+
+It is waiting for review in the Raycast Store. Until it is listed,
+[docs/raycast.md](docs/raycast.md) explains how to run it from this repository
+in about two minutes, on either platform.
 
 **Preview is the command it exists for.** A crawl takes minutes and a launcher
 is built for the second you spend in it, so the headline command is the engine's
@@ -278,6 +339,23 @@ up until an audit reports the property was not found.
 Interactive by nature, so it is deliberately **not** a GitHub Action input: a
 flag CI can accept and never satisfy is worse than no flag. In CI, set the
 three variables as secrets.
+
+It also brings back **where Google puts each page**, and what it is found for:
+
+- Every finding on a page Google ranks carries that page's average position, so
+  the report can put a template on page two ahead of one nobody has been shown.
+  Positions were in every response Google has ever sent and were being discarded.
+- **`search-console-striking`** names the crawled pages sitting at positions 11
+  to 20 — page two, where the click-through rate is roughly nothing and the
+  ranking is already earned — with the query each one is closest on. It is the
+  only list in this tool that is an opportunity rather than a fault, and every
+  number in it was measured by Google. Moving one of those up two places is
+  usually less work than a new page.
+
+Neither needs a second account, a scrape, or a keyword provider: it is the same
+connection, asked one more question. Google withholds any search too rare to be
+anonymous, so a low-traffic property gets positions and no queries — and the
+report says so rather than leaving silence to read as "found for nothing".
 
 The whole setup, the property-naming trap and what each failure note means:
 [docs/search-console.md](docs/search-console.md). A domain property is named `sc-domain:example.com` rather than by
@@ -329,6 +407,45 @@ The strings are a snapshot and will age — browser versions move every few week
 and nothing here can know that. They are close enough for a server deciding
 whether to answer, and `--user-agent` still takes a literal string for anything
 that has to be exact. It outranks `--browser` when both are given.
+
+### Shopify stores
+
+Since 30 May 2026 Shopify gives crawlers it cannot identify its strictest
+limits, and how a crawl behaves does not get it through: one request a second
+is still refused. A run against a Shopify store slows itself to one page at a
+time from the first response that says it is Shopify, waits as long as it is
+asked, and reports what it could not read as **not checked** — never as a
+broken page — but on most stores that still leaves most of the products unread.
+
+The way through is the store's own permission. If the store is yours:
+
+1. In the Shopify admin, **Online Store → Preferences → Crawler access → Create
+   signature**. Pick the domain the store is actually served from — `www.` and
+   the bare domain each need their own — and a validity of up to three months.
+2. Copy the two values into a file, each on a line with its name:
+
+   ```
+   Signature-Input: sig1=("@authority" "signature-agent");created=…;expires=…;keyid="…";tag="web-bot-auth"
+   Signature: sig1=:…:
+   ```
+
+3. Save it as `~/.config/seo-audit/signatures/<host>.txt` — for example
+   `~/.config/seo-audit/signatures/www.example.com.txt` — and every run against
+   that host uses it, from the terminal, the window or the local server. Or
+   name it for one run with `--signature <file>`.
+
+It is a credential, and treated as one. It is sent to the one origin it was
+made for and to nothing else — not to outbound links, not to the CDN, not to
+the bare domain when it was made for `www.` — and it is never written into a
+report, a kept run or a progress line; the report says only that the crawl was
+signed and when the signature expires. An expired one is not sent, and the run
+says so. A signature made for the host a store redirects away from is not sent
+either, and the run says that too, because a crawl that went out unsigned looks
+exactly like a signed one being refused.
+
+In CI, keep it in a repository secret and pass it to the Action's `signature`
+input. A named `--signature` file is refused for a portfolio or `--serve`, where
+it would reach every site audited; per-host files have no such problem.
 
 ### Checking outbound links
 
@@ -410,6 +527,85 @@ Rules with a `*` or a `:placeholder` match a shape rather than a URL, so asking
 for them literally proves nothing. They are counted and reported, never guessed
 at. A rule that works in one hop reports nothing at all.
 
+### The rest of the domain
+
+Every check above audits the site it was pointed at. `--hosts` asks a different
+question: what *else* is on this domain, and is any of it damaging the site that
+was.
+
+```bash
+node bin/seo-audit.mjs https://example.com --hosts
+```
+
+Discovery is [certificate transparency](https://certificate.transparency.dev) —
+the public log of every certificate ever issued, which is the only free, keyless
+source of hostnames there is. Two logs are asked, certspotter first and crt.sh
+second, because one is not dependable enough: asked five times in forty seconds,
+crt.sh answered twice. Verification is DNS and this tool's own fetcher, and that
+split is the whole design. The log is a *terrible* list of live hosts:
+it holds 3,425 distinct names for one large domain and roughly three thousand of
+them stopped existing years ago. So **nothing from the log is ever reported**. It
+produces candidates; a lookup and a request decide which of them are facts.
+
+Three things come out of it, and all three are invisible to a crawl of the site
+itself:
+
+- a **staging copy** nobody remembered to close — indexable, competing with
+  production for its own results, publishing whatever is being tested;
+- a **subdomain whose CNAME points at a service that is gone**, which anybody
+  can claim and then serve from a host on your domain;
+- a **second host serving the same site**, splitting every signal it earns.
+
+Plus an inventory, printed whether or not anything was wrong with it, because
+"what else is on this domain" is worth an answer on a healthy domain too:
+
+```
+  ── Hosts on example.com ──────────────────────────────────────
+  214 hostnames in certificate transparency, 9 of them resolving, 174 not looked up
+
+  ✗ staging.example.com   198.51.100.9    200  Example — Staging
+  ✗ blog.example.com                      CNAME → old-tenant.wpengine.net (gone)
+  · shop.example.com      198.51.100.20   200  Example Shop
+  · www.example.com       198.51.100.1    301 → the canonical host
+  · preview.example.com   198.51.100.31   200, noindex
+
+  Nameservers  ns1.cloudflare.com, ns2.cloudflare.com
+  Mail         aspmx.l.google.com
+  Policies     v=spf1 include:_spf.google.com ~all
+```
+
+It is off by default and stays that way. These logs are free, unauthenticated
+and rate-limited by IP, and gov.uk's 4,674 hostnames took 89 seconds to sweep —
+a crawl should not quietly spend that. When no log answers, the report says
+`hosts-not-checked` rather than showing a domain with nothing on it, for the same
+reason `tls-not-checked` exists: a missing finding reads exactly like a passing
+one. Across ten real domains that note fired twice, so it is not a rare branch.
+
+The staging check is also silent on any host that does not answer for **its own
+root**. Two real domains taught that one, in different disguises:
+`dev.gtm.github.com` answers 307 to `/login`, and that login page answers 200
+with HTML and no `noindex`; `dev.jquery.com` 301s to `bugs.jquery.com`, a
+different sibling entirely. In both cases every other clause passed and a host
+serving nothing was reported as a leaked copy of the site. One condition covers
+both, and it needs no vocabulary of login paths — which would only ever be the
+paths somebody thought of. The trade is a staging site redirecting `/` to `/en/`
+that goes unreported, which is the right way round to be wrong.
+
+It is **on by default in the macOS window and the Raycast extension, and off by
+default on the command line**. That is deliberate rather than an inconsistency:
+those two are watched by a person, where a few seconds buys a finding a crawl
+cannot otherwise see, and `npx` is a build step, where the same seconds are spent
+unasked and a third party gets called that nobody chose to call.
+
+The inventory travels with every format the engine writes — terminal, Markdown,
+HTML, JSON, the baseline, the macOS window and its PDF export. In CSV it arrives
+as rows at level `host`, the same way passing and not-checked rows already do,
+because a CSV holding two shapes is a CSV nothing can read in one go.
+
+The window reaches it from **Settings → Crawl**, and the Raycast extension from
+its preferences. The hosted deployment leaves it off unless `ALLOW_HOSTS` is set,
+because there a stranger would be spending one shared address's allowance.
+
 ### Sites without a sitemap
 
 If no sitemap can be found, the crawl follows links from the homepage instead
@@ -459,17 +655,22 @@ reason.
 |---|---|---|
 | `--md <file>` | — | Write a Markdown report |
 | `--html <file>` | — | Write a self-contained HTML report — one file, no assets |
+| `--reports [date]` | — | List the runs kept on this machine and stop. With a date, only those finished on or after it |
 | `--since <date>` | — | Crawl only URLs the sitemap says changed on or after this date. Refuses when `lastmod` cannot answer it |
 | `--exclude <glob>` | — | Leave URLs out of the crawl. Repeatable; `*` stops at a slash, `**` does not |
+| `--hosts` | — | Also audit the rest of the domain: what other hosts exist, which resolve, and what they serve. Off by default — one slow third-party lookup plus one per candidate host |
 | `--dry-run` | — | Say what would be crawled and stop. A handful of requests instead of hundreds |
 | `--write-sitemap <file>` | — | Write the sitemap this site should have had. Refuses on a crawl that did not see the whole site |
+| `--write-llms <file>` | — | Write the `llms.txt` this site should have had, in the [llmstxt.org](https://llmstxt.org) format, from the site's own titles and descriptions. Nothing is generated or rewritten. Refuses on a partial crawl, for the same reason |
+| `--write-schema <file>` | — | Write the JSON-LD this site could add — `WebSite`, `Organization`, `BreadcrumbList` — built **only** from strings the crawl read off the site. A step it cannot name from the site's own words is skipped, never invented from a slug |
 | `--json <file>` | — | Write a JSON report — findings, the grouped `causes` with their scope lines, and `meta`. Also usable as a baseline, which carries the findings only |
-| `--csv <file>` | — | Write the findings as a spreadsheet, one row each |
+| `--csv <file>` | — | Write the checklist as a spreadsheet: one row per finding with a `points` column for what fixing it is worth, then the checks that passed (`pass`) and the ones that did not apply (`not-checked`) |
 | `--baseline <file>` | — | Compare against a previous `--json` run; show only what changed |
 | `--update-baseline` | — | Rewrite the baseline after comparing |
 | `--limit <n>` | 200 | Maximum pages to check |
-| `--concurrency <n>` | 6 | Parallel requests. Comes down on its own if the server answers `429` |
+| `--concurrency <n>` | 6 | Parallel requests. Drops to one, with starts spaced a second apart, the first time the server answers `429` — or from the first response, on a Shopify store |
 | `--sitemap <url>` | auto | If `robots.txt` doesn't declare one and it isn't at a usual path. Without any sitemap, the crawl follows links instead |
+| `--signature <file>` | `~/.config/seo-audit/signatures/<host>.txt` | A crawler signature from the store's own Shopify admin, sent to the audited host and nowhere else — see [Shopify stores](#shopify-stores) |
 | `--redirects <file>` | — | Check a migration's redirect map against the live site (see below) |
 | `--check-external` | — | Also check links pointing off the site (see below) |
 | `--browser <name>` | — | Crawl as `chrome`, `firefox`, `safari`, `edge`, `googlebot`, `googlebot-desktop` or `bingbot` |
@@ -480,7 +681,7 @@ reason.
 | `--psi <urls>` | — | Measure these pages with PageSpeed Insights. A path glob names a section (see below) |
 | `--psi-sample <n>` | 3 | Pages measured per section glob |
 | `--psi-strategy` | `mobile` | `mobile` or `desktop` |
-| `--against <url>` | — | Compare against another deployment now — preview vs production |
+| `--against <url>` | — | Compare against another deployment now — a rebuild against the site it replaces. Findings are matched by path, so the two hosts need not be the same |
 | `--settle <s>` | — | Wait until the site serves consistent HTML before crawling |
 | `--fail-on <level>` | `error` | Exit 1 at `error`, `warn`, `new`, or `never` |
 | `--version` | — | Print the version |
@@ -611,6 +812,31 @@ survivable in CI instead of being switched off in week two.
 
 ---
 
+## The window, on Linux and Windows
+
+The macOS app is a thin client over a local server, and that server runs anywhere Node does:
+
+```bash
+npx @nurkamol/seo-audit --serve
+```
+
+It opens a browser onto the same window the macOS app draws: a sidebar of kept runs down the left, the report beside it, score ring and all. Everything the command line takes is in the form — the same table that decides what the macOS window reaches decides what this draws, so neither can quietly fall behind the other. Finished runs are kept and listed at `/reports`, two of them can be compared, and on macOS it is **the same folder the app uses**: a crawl started in the window is in the browser's list a second later, because there is one folder rather than two.
+
+Nothing leaves the machine. It binds to the loopback address, which is the whole of its security model.
+
+There is also a **native window for Windows and Linux** built on exactly this: a
+Tauri shell that starts the same server and shows the same report, in
+[`desktop/`](desktop/README.md). It ships a Node inside it, so there is nothing
+to install first. Every release attaches a `setup.exe`, a `.deb` and an
+AppImage, each built on its own runner and then **installed and run there**
+before it is attached. It tells you when there is a new version and offers
+whatever is safe for the way you installed it — `winget upgrade` in place, or
+the command to run, or the release page.
+
+`--no-open` if you would rather it did not open a browser. It opens one when a person ran the command and never when something else did, so the macOS window — which spawns this — is unaffected.
+
+---
+
 ## Hosting it, for people who will not open a terminal
 
 Optional, and off the main path. Everything above is free and runs on your own
@@ -662,6 +888,7 @@ Findings come at three levels: **error** (wrong, and costing traffic), **warning
 | Page returns 200 and is not a redirect listed in the sitemap | error |
 | The body is actually HTML — an XML or JSON file served as `text/html` is crawled and indexed as a page | warning |
 | A page the server answers `429` to is reported as rate limited, never as a page that failed — the crawl waits, slows down and comes back first | note |
+| A page bot protection answers instead of — a Cloudflare challenge, Shopify's "verify your connection" page, `403 Access denied`, Shopify's `430` — is reported as **not checked**, never as broken: visitors and Google are served it normally. A site's own `403` without those markers is still reported | note |
 | `noindex` on a page the sitemap advertises | error |
 | `X-Robots-Tag: noindex` — the same instruction as a header, invisible in the HTML | error |
 | `nofollow` on the page — Google follows none of its links, navigation included | warning |
@@ -685,6 +912,7 @@ Findings come at three levels: **error** (wrong, and costing traffic), **warning
 | `og:image` is not WebP — LinkedIn won't render it, WhatsApp is unreliable | warning |
 | `og:image` declares width and height | note |
 | `hreflang` codes are well formed — `en_US` with an underscore is the usual slip | error |
+| `hreflang` declared in the XML sitemap counts as declared — Google reads both places, and a finding says which file to fix | — |
 | `hreflang` lists the page itself, not only its translations | warning |
 | `<html lang>` agrees with what the page's own `hreflang` calls it | warning |
 | `<html lang>` agrees with the `Content-Language` header, compared by primary subtag — a header listing several languages agrees if the page's is one of them | warning |
@@ -717,6 +945,7 @@ Findings come at three levels: **error** (wrong, and costing traffic), **warning
 | `hreflang` is reciprocal — Google drops one-way pairs | error |
 | Something in the `hreflang` set is an `x-default` | note |
 | Pages carry the schema types `expect` says they should | error |
+| Links to a section inside a page find it — `/guide#installing` resolves even when `installing` was renamed, leaving the reader at the top. Not reported for a target the crawl never fetched, or one whose ids are built after load | warning |
 | No page is an orphan — in the sitemap but linked from nowhere | warning |
 | Orphans are only looked for when the crawl actually saw the site — a run cut short by `--limit`, or with pages that never loaded, says so instead of calling a fragment full of orphans | note |
 | Every page is within four clicks of the homepage, counted over the links actually in the HTML | note |
@@ -741,6 +970,8 @@ Findings come at three levels: **error** (wrong, and costing traffic), **warning
 | No `lastmod` is in the future | warning |
 | A favicon Google can use — the home page declares one that loads, or `/favicon.ico` is there | warning / note |
 | `llms.txt` exists | note |
+| **Which AI crawlers robots.txt lets in** — GPTBot, ClaudeBot, PerplexityBot, Google-Extended, CCBot and eight more, asked of the same parser Google's rules go through. Split by what blocking costs: an *answering* crawler fetches because somebody asked a question just now, a *training* one does not, and blocking the second changes nothing about being cited today. Always a **note**: refusing an AI crawler is a decision a publisher is entitled to make. It also says whether anybody made it — a block that arrives through `User-agent: *` is usually a CDN or plugin default | note |
+| `llms.txt` and `robots.txt` do not contradict each other — a site that serves a file whose only purpose is to tell an assistant what to read, while disallowing the agent that would read it, has one of the two files wrong | warning |
 | Everything once-per-domain is read on the host that answers — audit `example.com` when the site lives at `www.` and the audit moves there, saying so, rather than reading robots.txt off a 301 | note |
 | `http://`, `www.` and `https://www.` each reach the canonical host in one hop — a variant that answers 429 is reported as **not checked**, never as dead | warning / note |
 | The TLS certificate is not expired, and not expiring within 14 days | error / warning |
@@ -757,6 +988,93 @@ Findings come at three levels: **error** (wrong, and costing traffic), **warning
 | The link and image sweeps say so when they stop at their cap rather than implying they checked everything | note |
 | Every `og:image` actually loads, and isn't too heavy to scrape | error / warning |
 | A declared `twitter:image` loads, when it differs from `og:image` — its *absence* is fine, X falls back to Open Graph | error |
+| **A subdomain pointing at a service that is gone**, with `--hosts` — a CNAME whose target does not resolve. Anybody can register that name at the provider and serve from a host on your domain | error |
+| **A staging copy open to the index**, with `--hosts` — a host whose leftmost label names an environment (`staging`, `dev`, `uat`, `qa`, `preview`, `sandbox`…), answering 200 with HTML. Silent on one that says `noindex`, disallows crawling in its own robots.txt, canonicalises to production, or redirects there. `beta.` and `demo.` are deliberately not environments: companies ship both | warning |
+| **A second host serving the same site again**, with `--hosts` — bodies compared, not titles, and silent when its canonical points back at the canonical host | warning |
+| The host sweep says when the certificate log did not answer, and when it stopped at its cap — never silence in either case | note |
+
+---
+
+## What it can write for you
+
+Three of the outputs are not reports. They are the fix, built from what the crawl already read:
+
+| | |
+|---|---|
+| `--write-sitemap` | Every page that answered 200, is HTML, is indexable and is its own canonical |
+| `--write-llms` | The [llms.txt](https://llmstxt.org) — the site's own titles and descriptions, grouped by section |
+| `--write-schema` | `WebSite`, `Organization` and `BreadcrumbList` as JSON-LD |
+
+All three follow one rule and it is absolute: **every value is a string this crawl read off this site.** Nothing is generated, rewritten, summarised or inferred. A page with no description gets a line without one rather than a sentence somebody made up about it; an organisation is named only when the site names itself in `og:site_name`, because a wrong company name is the worst thing in that file to get wrong.
+
+Breadcrumbs make the rule concrete. A `<title>` is not a breadcrumb name — the first live run of this produced `Assets | Jekyll • Simple, blog-aware, static sites` as a step. So a step is named by the page's `<h1>` when it has exactly one, or by the words the site's own navigation uses to link to it, and by nothing else:
+
+```
+  wrote schema.json — 61 block(s) for 61 page(s)
+    60   BreadcrumbList          Jekyll › Docs › Assets
+    1    Organization
+    skipped 142 (a step could not be named from the site's own words)
+    skipped 8   (is at the top of the site, so there is no trail to describe)
+    skipped 1   (already declares a WebSite)
+```
+
+Structured data that describes a site inaccurately is worse than none: it is a machine-readable claim the page does not support, which is a manual-action category at Google. So 142 pages were skipped rather than given a name invented from a URL.
+
+And all three refuse outright on a crawl that did not see the whole site, because a file built from a third of a site is worse than no file — it looks complete. The refusal names the run that would work.
+
+---
+
+## The score
+
+Every report opens with a number out of 100, a grade and a ring:
+
+```
+  https://example.com
+  31 pages · 71 requests · 12.9s
+
+  74/100   C   ████████████████████░░░░░░░░
+  26.1 points across 9 checks · 61 passed · 22 did not apply
+  Clear the errors alone and it is 88.
+```
+
+It is a checklist that has been counted, and the arithmetic is small enough to print:
+
+| | |
+|---|---|
+| **A run starts at 100** and pays for what is wrong with it | Nothing is added for passing; a clean site is at 100 because nothing took points off |
+| **An error-level check costs 12 points, a warning 4** | Not a new judgement — every check already carries a level, argued over check by check when it was written. `scripts/check-levels.mjs` reads those levels back out of the source and a test asserts the table still matches, so a check promoted from warning to error cannot keep its old weight |
+| **A check on some pages costs its share** | A missing `<h1>` on 3 of 40 pages costs a tenth of a warning; the same fault on all 40 costs the whole of one |
+| **Notes cost nothing** | A note is "worth knowing, may be deliberate". An `llms.txt` nobody wanted is not a fault |
+| **A check that could not run is skipped, not passed** | A site with no images has not passed the alt-text check, and a run without `--psi` has not passed the performance ones. Both would be free points for doing less |
+
+So the score is an amount of known, named, locatable work subtracted from a clean sheet — never a prediction of a ranking, an estimate of traffic, or a grade against anybody else's site. What a check costs is what fixing it is worth, and every piece of work under **Start here** carries the points it returns:
+
+```
+    +4.0  ✗ No <h1>                    17 pages under /classes/, 62% of the crawl
+    +2.7  ! og:image is WebP           17 pages under /classes/
+    +1.3  ! Meta description will be cut off   4 pages under /journal/
+```
+
+Two runs of the same site are directly comparable. A run of one site against another is comparable to the degree that the same checks applied to both, which the report says out loud.
+
+### What passed, and what was never checked
+
+A missing finding reads exactly like a passing one, so both are named. **Passing** lists every check the site cleared, in its own words:
+
+```
+  ✓ Every page has a title
+  ✓ Every image has an alt attribute
+  ✓ No og:image is WebP
+```
+
+**Not checked** says why the rest did not apply, grouped by reason:
+
+```
+  · No page declares hreflang. (hreflang-invalid, hreflang-one-way, hreflang-dead, …)
+  · PageSpeed was not asked — run with --psi. (psi-score, psi-lcp, psi-cls, …)
+```
+
+The full checklist — every scored check with its weight, its area and its pass line — is served at `/checks` when the [hosted front end](#hosting-it-for-people-who-will-not-open-a-terminal) is running, so "what does this thing actually check" is a question with a fetchable answer.
 
 ---
 
@@ -765,6 +1083,9 @@ Findings come at three levels: **error** (wrong, and costing traffic), **warning
 ```
   https://example.com
   31 pages · 71 requests · 12.9s
+
+  74/100   C   ████████████████████░░░░░░░░
+  26.1 points across 9 checks · 61 passed · 22 did not apply
 
   ✗ No <h1> ×17
     The page has no headline.
@@ -784,7 +1105,9 @@ Findings come at three levels: **error** (wrong, and costing traffic), **warning
   20 error  91 warning  12 note
 ```
 
-Findings are grouped by check, not by page, because the fix is usually one change applied everywhere.
+Findings are grouped by check, not by page, because the fix is usually one change applied everywhere. Errors and warnings come first; notes follow under **Worth knowing**, which says out loud that none of them cost the score anything.
+
+Then **Passing**, then **Not checked**.
 
 Some warnings are meant to be lived with. A contact page is *supposed* to be short; a privacy policy has no business carrying editorial links. The tool reports what is true and leaves the judgement to you — it has no way to know which pages are meant to rank.
 
@@ -825,6 +1148,13 @@ Two rules that keep the tool trustworthy:
 
 1. **No false positives.** A check that cries wolf gets the whole report ignored. If a pattern is sometimes legitimate, it is a `note`, not an `error`.
 2. **No dependencies.** It must keep running with a bare `npx` on a machine with nothing installed.
+
+```bash
+npm test          # the engine, the Worker and the extension — no install, any platform
+npm run test:all  # and the macOS app's own Swift suite, where there is a toolchain for it
+```
+
+There are two suites and `npm test` runs one. Keeping it portable is the point — it works on a machine with nothing on it. `test:all` runs both and says plainly when it could not run the second, rather than exiting green having skipped half the work.
 
 See [ROADMAP.md](ROADMAP.md) for what is planned, [CHANGELOG.md](CHANGELOG.md) for what changed.
 

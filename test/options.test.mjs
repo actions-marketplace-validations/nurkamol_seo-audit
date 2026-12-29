@@ -68,6 +68,133 @@ test('a parameter the window sends is one the table knows about', () => {
     `the window sends ${orphans.join(', ')}, which no flag in src/options.mjs corresponds to`);
 });
 
+// The macOS app has a Swift test suite of its own, and `npm test` cannot run
+// it: `swift test` needs a toolchain that most machines touching this repo do
+// not have, which is the same reason the checks above read Swift source rather
+// than running it. That suite pins the parameters a default run sends, in a
+// list of its own — and adding `llms-out` and `schema-out` left it stale, so a
+// release job failed on it minutes after everything here was green.
+//
+// So the two lists are compared here instead, on whatever machine changed one.
+test('the app\'s own test knows which parameters every run sends', () => {
+  // The literals inside `var items = [...]` in queryItems() — the ones sent
+  // unconditionally, rather than the ones a setting adds.
+  const swift = read('mac/SeoAudit/CrawlSettings.swift');
+  const block = swift.slice(swift.indexOf('var items = ['), swift.indexOf(']', swift.indexOf('var items = [')));
+  const always = new Set([...block.matchAll(/name: "([a-zA-Z-]+)"/g)].map((m) => m[1]));
+  assert.ok(always.size >= 3, 'expected to find the unconditional parameters');
+
+  // A setting that defaults to *on* is sent by a default run too, even though
+  // it is added conditionally rather than in the literal above. `hosts` is the
+  // first of those: the window audits the rest of the domain unless told not
+  // to, because it is a window somebody is watching. Read out of the Swift
+  // rather than listed here, so flipping a default in one file cannot leave
+  // this test describing the other one.
+  for (const [, name] of swift.matchAll(/@AppStorage\("seo-audit\.crawl\.(\w+)"\) var \w+ = true\b/g)) {
+    const sent = swift.match(new RegExp(`if ${name} \\{ items\\.append\\(\\.init\\(name: "([a-zA-Z-]+)"`));
+    if (sent) always.add(sent[1]);
+  }
+
+  // What ModelTests.swift asserts a default run sends.
+  const tests = read('mac/Tests/SeoAuditTests/ModelTests.swift');
+  const expectation = tests.match(/#expect\(names == \[([^\]]+)\]\)/);
+  assert.ok(expectation, 'ModelTests.swift no longer pins the default parameters');
+  const pinned = new Set([...expectation[1].matchAll(/"([a-zA-Z-]+)"/g)].map((m) => m[1]));
+
+  const missing = [...always].filter((name) => !pinned.has(name));
+  const stale = [...pinned].filter((name) => !always.has(name));
+  assert.deepEqual(missing, [],
+    `CrawlSettings.swift always sends ${missing.join(', ')} and ModelTests.swift does not expect it. ` +
+    'Add it there, or `swift test` fails in CI long after this passed.');
+  assert.deepEqual(stale, [],
+    `ModelTests.swift expects ${stale.join(', ')} and CrawlSettings.swift no longer sends it`);
+});
+
+// The version lives in four files and a bump touches one of them.
+//
+// This is not tidiness. The desktop shell refuses to start when its own version
+// disagrees with the engine's — that guard exists because Tauri's Windows
+// installer can replace one and not the other, and a stale engine runs old
+// checks while looking new. The guard compares `CARGO_PKG_VERSION` with what
+// `bin/seo-audit.mjs --version` prints, which is the root `package.json`. Bump
+// one without the other and every bundled build refuses to open, on somebody
+// else's machine, after the tag is already pushed.
+test('every file that carries the version agrees about it', () => {
+  const version = JSON.parse(read('package.json')).version;
+  assert.match(version, /^\d+\.\d+\.\d+$/, 'the engine should have a plain semver');
+
+  const elsewhere = {
+    'desktop/package.json': JSON.parse(read('desktop/package.json')).version,
+    'desktop/src-tauri/tauri.conf.json': JSON.parse(read('desktop/src-tauri/tauri.conf.json')).version,
+    'desktop/src-tauri/Cargo.toml':
+      read('desktop/src-tauri/Cargo.toml').match(/^version\s*=\s*"([^"]+)"/m)?.[1],
+    // The lock records the package's own version as well. Cargo rewrites it on
+    // build, so a stale one does not break anything — it shows up instead as a
+    // diff nobody made, and 1.41.0 shipped with this saying 1.40.1.
+    'desktop/src-tauri/Cargo.lock':
+      read('desktop/src-tauri/Cargo.lock').match(/name = "seo-audit"\nversion = "([^"]+)"/)?.[1],
+  };
+
+  const disagreeing = Object.entries(elsewhere)
+    .filter(([, theirs]) => theirs !== version)
+    .map(([file, theirs]) => `${file} says ${theirs ?? '(nothing)'}`);
+
+  assert.deepEqual(disagreeing, [],
+    `package.json says ${version} and ${disagreeing.join(', ')}. The desktop shell refuses to ` +
+    'start when its version and the engine\'s disagree, so this is not cosmetic.');
+});
+
+test('the winget identifier the workflow publishes is the one the shell looks for', () => {
+  // Windows' update path runs `winget list --id <identifier>` to find out whether
+  // this copy came from winget, and `winget upgrade --id <identifier>` to move
+  // it. Both are silent when the identifier is one winget has never heard of —
+  // no error, no output, just an app that never offers an update. So the name in
+  // the Rust and the name the release workflow submits under have to be the same
+  // string, and nothing at runtime would ever tell us they had drifted.
+  const workflow = read('.github/workflows/desktop.yml');
+  const published = workflow.match(/^\s*identifier:\s*(\S+)\s*$/m)?.[1];
+  assert.ok(published, 'the desktop workflow should submit a winget manifest under some identifier');
+
+  // One constant in the Rust, because the query, the upgrade command and this
+  // check all have to mean the same package.
+  const rust = read('desktop/src-tauri/src/updates.rs');
+  const declared = rust.match(/pub const WINGET_ID: &str = "([^"]+)";/)?.[1];
+  assert.ok(declared, 'updates.rs should declare WINGET_ID');
+
+  assert.equal(declared, published,
+    `updates.rs asks winget about ${declared}, but the workflow publishes ${published}. ` +
+    'winget answers a name it does not know with silence, so this drift would ship as ' +
+    'a Windows build that simply never finds an update.');
+
+  // And nothing may go back to spelling it out by hand.
+  const literals = [...rust.matchAll(/"--id",\s*"([^"]+)"/g)].map((m) => m[1]);
+  assert.deepEqual(literals, [],
+    'the identifier belongs in WINGET_ID, not written out again beside it');
+});
+
+test('a CHANGELOG version says Added or Fixed once, not twice', () => {
+  // Entries get inserted by anchoring on a neighbour, and when the anchor is in
+  // another section the result is a second heading of the same name. It has
+  // happened before three releases in a row and was caught by eye each time;
+  // the section becomes the release notes, so the fourth would have shipped.
+  const text = read('CHANGELOG.md');
+  const versions = [...text.matchAll(/^## \[[^\]]+\].*$/gm)];
+  const wrong = [];
+
+  for (const [i, heading] of versions.entries()) {
+    const body = text.slice(heading.index, versions[i + 1]?.index ?? text.length);
+    const seen = new Map();
+    for (const [, kind] of body.matchAll(/^### (\w+)$/gm)) {
+      seen.set(kind, (seen.get(kind) ?? 0) + 1);
+    }
+    for (const [kind, times] of seen) {
+      if (times > 1) wrong.push(`${heading[0].trim()} has ${times} "### ${kind}" sections`);
+    }
+  }
+
+  assert.deepEqual(wrong, [], wrong.join('; '));
+});
+
 test('every reason is a sentence somebody can act on', () => {
   for (const { flag, reason } of notInApp()) {
     assert.equal(typeof reason, 'string', `${flag} needs a reason, not ${reason}`);

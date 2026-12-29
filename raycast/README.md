@@ -15,7 +15,7 @@ none of them could see, because it was only wrong on pages they never opened.
 |---|---|
 | **Preview Site** | How big is this, and is it the right one — about a second, three requests, no page fetched |
 | **Audit Site** | Crawl it and list what to change, worst first |
-| **Recent Reports** | Every run the macOS app has already finished |
+| **Recent Reports** | Every run the desktop app has already finished |
 
 ### Preview comes first on purpose
 
@@ -59,13 +59,16 @@ forty, not forty rows.
   than by URL, heading structure, images with no alt text
 - **Performance** — never estimated. `--psi` asks Google for Google's own
   field measurement, or the number is not shown at all
+- **Search Console** — optional, and the one number here that is not a proxy:
+  how many times Google actually showed each page, so a finding on a page with
+  traffic sorts above one on a page nobody sees
 
 ![What to change, worst first](media/seo-audit-2.png)
 
 ## Export
 
-`⌘E` on any result writes **HTML**, **Markdown**, **CSV**, **JSON** or a
-**corrected sitemap** to `~/Downloads`.
+`⌘E` (`Ctrl+E` on Windows) on any result writes **HTML**, **Markdown**,
+**CSV**, **JSON** or a **corrected sitemap** to your Downloads folder.
 
 The corrected sitemap is the one worth knowing about: it lists what the site
 should actually be advertising, with the dead and redirected and non-indexable
@@ -75,7 +78,9 @@ somebody's index.
 
 ## Settings
 
-`⌘,` reaches every flag that shapes a run:
+`⌘,` reaches every flag that shapes a run. On Windows, where Raycast keeps
+`Ctrl+,` for its own settings, it is **Open Extension Preferences** in the
+`Ctrl+K` menu:
 
 | | |
 |---|---|
@@ -87,18 +92,20 @@ somebody's index.
 | Only what changed | Crawl only pages whose `lastmod` is newer than a date |
 | Identify as | Which browser and system to send, or your own user agent |
 | Performance | Which pages to measure, how many, mobile or desktop |
-| Silenced checks | Ids to ignore — copy one off any finding with `⌘.` |
+| Search Console | Ask Google for impressions per page, and which property to ask about |
+| Silenced checks | Ids to ignore — copy one off any finding with `⌘.` (`Ctrl+.`) |
 
 Anything left at its default is not sent, so the defaults stay written down in
 one place: the engine.
 
 ![Every flag that shapes a run](media/seo-audit-3.png)
 
-## It shares a library with the macOS app
+## It shares a library with the desktop app
 
-Both read `~/Library/Application Support/seo-audit`, so a crawl you ran in the
-app window is in **Recent Reports** a second later, with nothing synchronised or
-copied. A seven-minute crawl should only ever happen once.
+Both read the same folder — `~/Library/Application Support/seo-audit` on a
+Mac, `%APPDATA%\seo-audit` on Windows — so a crawl you ran in the app window is
+in **Recent Reports** a second later, with nothing synchronised or copied. A
+seven-minute crawl should only ever happen once.
 
 Reading only, deliberately: deleting somebody's seven minutes behind a single
 Return is not a trade worth offering. That stays in the app, where the
@@ -142,7 +149,12 @@ in a static manifest cannot read the engine's list at runtime.
 screen rather than a preference. `--compare-as` fetches a sample twice.
 `--settle` waits out a deploy. `--redirects` and `--config` are files a
 repository commits. `--fail-on` needs an exit code a launcher does not have.
-`--search-console` needs an OAuth client and has never run against the live API.
+
+`--search-console` **is** here — the checkbox and the property field under
+Settings. Signing in stays a terminal errand
+(`npx @nurkamol/seo-audit --search-console-login`, once), because it opens a
+browser and writes a credential to disk; without it the report names what is
+missing rather than going quiet.
 
 All of them are in the command line: `npx @nurkamol/seo-audit example.com`.
 
@@ -164,7 +176,7 @@ components are thin over it on purpose: what goes wrong quietly is a preference
 that parses to `NaN` pages, a library row pointing at a file that is gone, or a
 refusal drawn as a result, and all three are in the tested half.
 
-`lib/engine.ts` is the one place that says what the engine returns, and
+`src/engine.ts` is the one place that says what the engine returns, and
 `lib/engine-package.d.ts` is why it has to: the engine ships plain ESM with no
 type declarations and stays that way, because the command line's premise is
 that it runs under `npx` with nothing installed and emitting types would mean a

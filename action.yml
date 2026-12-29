@@ -47,6 +47,15 @@ inputs:
       people's servers rate-limit and bot-block; only a 404, a 410 or no answer
       at all is ever reported. Set to any non-empty value.
     required: false
+  hosts:
+    description: >
+      Also audit the rest of the domain. Asks certificate transparency what
+      other hosts exist, resolves them, and fetches the ones that are live —
+      a staging copy open to the index, a subdomain whose CNAME points at a
+      service that is gone, a second host serving the same site. Off by default
+      because it is one slow third-party lookup plus one per candidate host.
+      Set to any non-empty value.
+    required: false
   verbose:
     description: >
       Log every request as it happens. Useful when a run is slow or a site
@@ -89,6 +98,35 @@ inputs:
   csv:
     description: >
       Where to write the findings as a spreadsheet, one row per finding. Off
+      unless a path is given.
+    required: false
+  signature:
+    description: >
+      The store's own crawler signature, for a Shopify store that throttles
+      unsigned crawlers: the two lines "Signature-Input: …" and "Signature: …"
+      as copied from Online Store → Preferences → Crawler access. Pass it from
+      a repository secret, never inline — it is a credential. It is written to
+      a file only the runner can read, sent to the audited host and nowhere
+      else, and deleted when the step ends.
+    required: false
+  write-sitemap:
+    description: >
+      Where to write the sitemap this site should have had — every page that
+      answered 200, is HTML, is indexable and is its own canonical. Refuses on
+      a crawl that did not see the whole site rather than writing a short one.
+      Off unless a path is given.
+    required: false
+  write-llms:
+    description: >
+      Where to write the llms.txt this site should have had, in the
+      llmstxt.org format, from the site's own titles and descriptions. Refuses
+      on a partial crawl for the same reason as write-sitemap. Off unless a
+      path is given.
+    required: false
+  write-schema:
+    description: >
+      Where to write the JSON-LD this site could add — WebSite, Organization
+      and BreadcrumbList, built only from strings the crawl actually read. Off
       unless a path is given.
     required: false
   comment:
@@ -138,6 +176,7 @@ runs:
         INPUT_PSI_SAMPLE: ${{ inputs.psi-sample }}
         INPUT_VERBOSE: ${{ inputs.verbose }}
         INPUT_CHECK_EXTERNAL: ${{ inputs.check-external }}
+        INPUT_HOSTS: ${{ inputs.hosts }}
         INPUT_SETTLE: ${{ inputs.settle }}
         INPUT_BROWSER: ${{ inputs.browser }}
         INPUT_OS: ${{ inputs.os }}
@@ -145,6 +184,7 @@ runs:
         INPUT_REPORT: ${{ inputs.report }}
         INPUT_JSON: ${{ inputs.json }}
         INPUT_CSV: ${{ inputs.csv }}
+        INPUT_SIGNATURE: ${{ inputs.signature }}
       run: |
         args=("$INPUT_URL" --html "$INPUT_REPORT" --json "$INPUT_JSON" --fail-on "$INPUT_FAIL_ON")
         [ -n "$INPUT_BASELINE" ] && args+=(--baseline "$INPUT_BASELINE")
@@ -155,10 +195,20 @@ runs:
         [ -n "$INPUT_SEARCH_CONSOLE" ] && args+=(--search-console "$INPUT_SEARCH_CONSOLE")
         [ -n "$INPUT_VERBOSE" ]  && args+=(--verbose)
         [ -n "$INPUT_CHECK_EXTERNAL" ] && args+=(--check-external)
+        [ -n "$INPUT_HOSTS" ]    && args+=(--hosts)
         [ -n "$INPUT_SETTLE" ]   && args+=(--settle "$INPUT_SETTLE")
         [ -n "$INPUT_BROWSER" ]  && args+=(--browser "$INPUT_BROWSER")
         [ -n "$INPUT_OS" ]       && args+=(--os "$INPUT_OS")
+        if [ -n "$INPUT_SIGNATURE" ]; then
+          sig="$RUNNER_TEMP/seo-audit-signature.txt"
+          ( umask 077; printf '%s\n' "$INPUT_SIGNATURE" > "$sig" )
+          trap 'rm -f "$sig"' EXIT
+          args+=(--signature "$sig")
+        fi
         [ -n "$INPUT_CSV" ]      && args+=(--csv "$INPUT_CSV")
+        [ -n "$INPUT_WRITE_SITEMAP" ] && args+=(--write-sitemap "$INPUT_WRITE_SITEMAP")
+        [ -n "$INPUT_WRITE_LLMS" ] && args+=(--write-llms "$INPUT_WRITE_LLMS")
+        [ -n "$INPUT_WRITE_SCHEMA" ] && args+=(--write-schema "$INPUT_WRITE_SCHEMA")
 
         node "$SEO_AUDIT_BIN" "${args[@]}"
         status=$?

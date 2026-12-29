@@ -335,6 +335,70 @@ struct PDFTests {
     }
 }
 
+@Suite("Packing a PDF's pages")
+struct PaginationTests {
+    /// `(keepWithNext, height)` in the shape `PDF.paginate` takes.
+    private func heading(_ h: CGFloat = 40) -> (keepWithNext: Bool, height: CGFloat) {
+        (keepWithNext: true, height: h)
+    }
+    private func body(_ h: CGFloat) -> (keepWithNext: Bool, height: CGFloat) {
+        (keepWithNext: false, height: h)
+    }
+
+    @Test("a heading is never the last thing on a page")
+    func headingTravelsWithItsContent() {
+        // The real shape of the bug: a heading fits, and then a cause block
+        // that is most of a page tall does not. gohugo.io had a near-empty page
+        // for every section this way.
+        let pages = PDF.paginate([body(300), heading(), body(700)], usable: 754)
+
+        #expect(pages.count == 2)
+        #expect(pages[0] == [0])          // the heading left with its content
+        #expect(pages[1] == [1, 2])
+    }
+
+    @Test("a heading that is not stranded stays where it is")
+    func headingStaysWhenItsContentFits() {
+        // The half that matters: keep-with-next must not push headings onto new
+        // pages when there was never a problem. Everything here fits on one.
+        let pages = PDF.paginate([body(100), heading(), body(200)], usable: 754)
+
+        #expect(pages.count == 1)
+        #expect(pages[0] == [0, 1, 2])
+    }
+
+    @Test("a page is never emitted empty")
+    func headingsAloneDoNotMakeABlankPage() {
+        // A block taller than a whole page still overflows by design. The
+        // heading goes with it rather than the packer producing a page holding
+        // nothing but the heading — or worse, an empty one.
+        let pages = PDF.paginate([body(700), heading(), body(900)], usable: 754)
+
+        #expect(!pages.contains { $0.isEmpty })
+        #expect(pages.count == 2)
+        #expect(pages[1] == [1, 2])
+    }
+
+    @Test("consecutive headings travel together")
+    func stackedHeadingsAllMove() {
+        let pages = PDF.paginate([body(300), heading(), heading(), body(700)], usable: 754)
+
+        #expect(pages.count == 2)
+        #expect(pages[0] == [0])
+        #expect(pages[1] == [1, 2, 3])
+    }
+
+    @Test("every block is placed exactly once, in order")
+    func nothingIsLostOrRepeated() {
+        let blocks = [body(300), heading(), body(700), body(120), heading(), body(600)]
+        let pages = PDF.paginate(blocks, usable: 754)
+
+        // The failure this guards against is silent: a packer that drops a
+        // block produces a shorter, plausible-looking PDF.
+        #expect(pages.flatMap { $0 } == Array(blocks.indices))
+    }
+}
+
 /// Enough of PDFKit to check the export, kept here so the app itself does not
 /// link a framework it has no other use for.
 import PDFKit
@@ -356,6 +420,7 @@ struct CrawlSettingsTests {
         settings.speed = .normal
         settings.limit = 200
         settings.checkExternal = false
+        settings.hosts = true       // the shipped default, not a test's leftover
         settings.browser = ""
         settings.system = ""
         settings.sitemap = ""
@@ -369,10 +434,18 @@ struct CrawlSettingsTests {
         let names = Set(items.map(\.name))
         // Sending concurrency=6 explicitly would move the default out of the
         // engine and into this app, where changing it later would not take.
-        // `sitemap-out` is not a setting: rebuilding the sitemap needs per-page
-        // data that is gone by the time the report arrives, so it is always
-        // asked for and costs one already-cached request.
-        #expect(names == ["url", "limit", "format", "sitemap-out"])
+        //
+        // The three `-out` parameters are not settings. Each is built from
+        // per-page data that is gone by the time the report arrives — the
+        // sitemap from every page's status and canonical, `llms.txt` and the
+        // structured data from their titles and descriptions — so all three
+        // are always asked for. The sitemap costs one already-cached request
+        // and the other two cost none at all.
+        //
+        // `hosts` is here because the window defaults it on: this is a window
+        // somebody is watching, where a few seconds buys a finding a crawl
+        // cannot otherwise see. The command line defaults the other way.
+        #expect(names == ["url", "limit", "format", "hosts", "sitemap-out", "llms-out", "schema-out"])
         #expect(items.first { $0.name == "format" }?.value == "json")
     }
 
@@ -386,6 +459,32 @@ struct CrawlSettingsTests {
         #expect(items.first { $0.name == "concurrency" }?.value == "1")
         #expect(CrawlSettings.Speed.gentle.connections < CrawlSettings.Speed.normal.connections)
         #expect(CrawlSettings.Speed.normal.connections < CrawlSettings.Speed.fast.connections)
+    }
+
+    @MainActor
+    @Test("the domain sweep is off unless it is asked for")
+    func hosts() {
+        let settings = fresh()
+        let run = Run(url: "https://x.test", limit: 10)
+
+        // On by default in a window somebody is watching, where a few seconds
+        // buys a finding a crawl cannot otherwise see. The command line
+        // defaults the other way, and that difference is deliberate.
+        let asked = Dictionary(
+            settings.queryItems(for: run).map { ($0.name, $0.value) },
+            uniquingKeysWith: { a, _ in a }
+        )
+        #expect(asked["hosts"] == "1")
+
+        // Off means sending nothing, not sending "0" — the engine reads a
+        // present parameter as a request.
+        settings.hosts = false
+        defer { settings.hosts = true }
+        let quiet = Dictionary(
+            settings.queryItems(for: run).map { ($0.name, $0.value) },
+            uniquingKeysWith: { a, _ in a }
+        )
+        #expect(quiet["hosts"] == nil)
     }
 
     @MainActor
@@ -485,15 +584,27 @@ struct ComparisonTests {
                                  at: Date(timeIntervalSince1970: 1_000))
         let second = library.keep(report, site: "https://a.test", raw: raw,
                                   at: Date(timeIntervalSince1970: 2_000))
-        _ = library.keep(report, site: "https://b.test", raw: raw,
-                         at: Date(timeIntervalSince1970: 3_000))
+        let other = library.keep(report, site: "https://b.test", raw: raw,
+                                 at: Date(timeIntervalSince1970: 3_000))
 
+        // The one thing that must never be offered is the run on screen.
         let offered = library.otherRuns(of: "a.test", besides: second)
-        #expect(offered.map(\.id) == [first.id], "only the other run of the same site")
-        #expect(library.otherRuns(of: "b.test", besides: nil).count == 1)
-        // The first audit of a site has nothing to compare against, and the
-        // menu says so rather than being absent.
-        #expect(library.otherRuns(of: "a.test", besides: first).map(\.id) == [second.id])
+        #expect(!offered.contains { $0.id == second.id }, "never itself")
+
+        // Runs of this same site come first, then everything else — the
+        // question people arrive with is usually "is the rebuild better than
+        // the site it replaces", and the rebuild lives on a different host.
+        // The engine compares those two by path rather than by URL.
+        #expect(offered.map(\.id) == [first.id, other.id])
+
+        // A host with one run of its own still has the rest of the library to
+        // compare against, so the menu is never empty when it need not be.
+        #expect(library.otherRuns(of: "b.test", besides: nil).map(\.id).first == other.id)
+        #expect(library.otherRuns(of: "b.test", besides: other).count == 2)
+
+        // The first audit of a site has no earlier run of its own, and the
+        // menu says which rows are the other sites rather than mixing them in.
+        #expect(library.otherRuns(of: "a.test", besides: first).map(\.id) == [second.id, other.id])
     }
 
     @MainActor
@@ -597,6 +708,116 @@ struct PreviewTests {
         settings.userAgent = "   "
         let fallback = settings.queryItems(for: Run(url: "https://a.test", limit: 10))
         #expect(fallback.contains { $0.name == "browser" }, "whitespace is not a user agent")
+    }
+}
+
+@Suite("An upgrade that upgraded nothing")
+struct UpgradeVerificationTests {
+    @Test("the installed version is read out of what brew actually prints")
+    func reads() {
+        // The real shape, deprecation notices and all — brew prints those to
+        // the same stream, and a parser that took the first line would read a
+        // tap path as a version.
+        let transcript = [
+            "Warning: Calling the `verified` parameter in the `url` stanza is deprecated!",
+            "/opt/homebrew/Library/Taps/nurkamol/homebrew-seo-audit/Casks/seo-audit.rb:16",
+            "",
+            "seo-audit 1.40.0",
+        ]
+        #expect(Updates.caskVersion(in: transcript)?.description == "1.40.0")
+    }
+
+    @Test("several installed versions read as the newest")
+    func several() {
+        // brew lists every version it kept, oldest first.
+        #expect(Updates.caskVersion(in: ["seo-audit 1.39.0 1.40.1"])?.description == "1.40.1")
+    }
+
+    @Test("nothing to read is nil, never a version")
+    func nothing() {
+        // nil means the question could not be answered, and an unanswered
+        // question must never be reported as a failed upgrade.
+        #expect(Updates.caskVersion(in: []) == nil)
+        #expect(Updates.caskVersion(in: ["Error: Cask 'seo-audit' is not installed."]) == nil)
+        // A cask that is not ours is not an answer about ours.
+        #expect(Updates.caskVersion(in: ["something-else 2.0.0"]) == nil)
+        // A name with no version behind it is not a version.
+        #expect(Updates.caskVersion(in: ["seo-audit"]) == nil)
+    }
+}
+
+@Suite("The rest of the domain, carried with the report")
+struct HostInventoryTests {
+    private func report(_ json: String) throws -> Report {
+        try JSONDecoder().decode(Report.self, from: Data(json.utf8))
+    }
+
+    private let withHosts = """
+    {"meta":{"origin":"https://x.test","pages":1,"hosts":{
+       "apex":"x.test","found":40,"resolved":2,"capped":6,
+       "nameservers":["ns1.x.net"],"mail":["mx.x.net"],"policies":["v=spf1 -all"],
+       "rows":[
+         {"host":"staging.x.test","addresses":["198.51.100.9"],"cname":null,"dangling":false,
+          "status":200,"title":"Staging","redirectsHome":false,"noindex":false,"checked":true},
+         {"host":"gone.x.test","addresses":[],"cname":"dead.example.net","dangling":true,
+          "status":null,"title":null,"redirectsHome":false,"noindex":false,"checked":false}]}},
+     "findings":[
+       {"level":"warn","id":"staging-indexable","title":"open","detail":"d","url":"https://staging.x.test/"},
+       {"level":"error","id":"subdomain-takeover","title":"gone","detail":"d","url":"https://gone.x.test/"}],
+     "causes":[]}
+    """
+
+    @Test("an inventory arrives with the report and keeps its numbers")
+    func decodes() throws {
+        let inventory = try #require(report(withHosts).meta.hosts)
+        #expect(inventory.apex == "x.test")
+        // Found and resolved are different questions — certificate
+        // transparency names hosts that stopped existing years ago — and the
+        // window must not collapse them into one number.
+        #expect(inventory.found == 40)
+        #expect(inventory.resolved == 2)
+        #expect(inventory.capped == 6)
+        #expect(inventory.rows.count == 2)
+        #expect(inventory.nameservers == ["ns1.x.net"])
+    }
+
+    @Test("a report from a run that never asked has no inventory, not an empty one")
+    func absent() throws {
+        // The distinction the whole feature rests on: a domain nobody looked at
+        // must not read as a domain with nothing on it.
+        let plain = """
+        {"meta":{"origin":"https://x.test","pages":1},"findings":[],"causes":[]}
+        """
+        #expect(try report(plain).meta.hosts == nil)
+    }
+
+    @Test("each row says what it is in one line")
+    func summaries() throws {
+        let rows = try #require(report(withHosts).meta.hosts).rows
+        #expect(rows[0].summary == "200  Staging")
+        // The name it points at is the thing somebody has to go and delete, so
+        // it is named rather than reduced to a status.
+        #expect(rows[1].summary == "CNAME → dead.example.net (gone)")
+    }
+
+    @Test("the hosts a finding is about are marked, worst level winning")
+    func flagged() throws {
+        let flagged = try report(withHosts).flaggedHosts
+        #expect(flagged["staging.x.test"] == .warn)
+        #expect(flagged["gone.x.test"] == .error)
+        // A host nothing was said about is not marked.
+        #expect(flagged["x.test"] == nil)
+    }
+
+    @Test("an exported report carries the inventory it was shown with")
+    func roundTrips() throws {
+        // Meta declares its CodingKeys by hand for the export, and the same
+        // enum is what Decodable synthesises against — so a field missing from
+        // it is a field that neither writes nor reads back.
+        let meta = try report(withHosts).meta
+        let again = try JSONDecoder().decode(Meta.self, from: JSONEncoder().encode(meta))
+        #expect(again.hosts?.rows.map { $0.host } == ["staging.x.test", "gone.x.test"])
+        #expect(again.hosts?.found == 40)
     }
 }
 
@@ -744,5 +965,186 @@ struct SharedDetailTests {
         let first = group.first!.detail
         #expect(!group.allSatisfy { $0.detail == first }, "so each page shows its own")
         #expect(Set(group.map(\.detail)).count == 2)
+    }
+}
+
+// MARK: - Updating, without leaving the window
+
+/// The button used to open Terminal and paste a command into it, which is a
+/// tool explaining how to update itself rather than updating. Homebrew still
+/// does the part that matters — it verifies the download against the checksum
+/// the build wrote — so what changed is where it runs, not who does it.
+/// Somewhere for a `@Sendable` handler to put what it was given.
+private final class Collected: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: [String] = []
+    func add(_ line: String) { lock.lock(); stored.append(line); lock.unlock() }
+    var lines: [String] { lock.lock(); defer { lock.unlock() }; return stored }
+}
+
+@Suite("Letting Homebrew do it, here")
+struct UpgradeTests {
+    @Test("a newer version the API could not confirm is still announced")
+    func unconfirmed() {
+        // GitHub's anonymous quota is sixty an hour per address, shared with
+        // every other tool on the machine, so exhausting it is ordinary. When
+        // it was exhausted this app fell back to the Atom feed and then said
+        // nothing at all — and no banner reads exactly like "you are up to
+        // date", which is the failure this project's whole report format exists
+        // to avoid, applied to itself. Found on a real machine at 0 of 60.
+        let release = { (tag: String, fromFeed: Bool, prerelease: Bool) in
+            Release(tagName: tag, name: nil, body: nil, publishedAt: nil,
+                    htmlUrl: "https://x.test", prerelease: prerelease, fromFeed: fromFeed)
+        }
+        let here = Version("1.33.1")
+
+        let feed = Updates.announce(in: [release("v1.34.0", true, false)], current: here)
+        #expect(feed.confirmed == nil, "a feed release must not be announced as a full one")
+        #expect(feed.unconfirmed?.tagName == "v1.34.0", "but it must be announced as something")
+
+        // Confirmed by the API: the ordinary case, and only one of the two.
+        let api = Updates.announce(in: [release("v1.34.0", false, false)], current: here)
+        #expect(api.confirmed?.tagName == "v1.34.0")
+        #expect(api.unconfirmed == nil, "one banner, not two")
+
+        // Nothing newer, from either source.
+        let same = Updates.announce(in: [release("v1.33.1", true, false)], current: here)
+        #expect(same.confirmed == nil)
+        #expect(same.unconfirmed == nil)
+
+        // And a prerelease is still never the newest, whichever source said so.
+        let pre = Updates.announce(in: [release("v2.0.0", false, true)], current: here)
+        #expect(pre.confirmed == nil)
+        #expect(pre.unconfirmed == nil)
+    }
+
+    @Test("Homebrew is found by path, because a Finder-launched app has no PATH")
+    func found() {
+        // `which brew` finds nothing in an app launched from the Finder: it
+        // inherits a minimal PATH with neither prefix on it, so the update
+        // button would report Homebrew missing on a machine that installed the
+        // app *with* Homebrew.
+        #expect(Updates.brewPath { $0 == "/opt/homebrew/bin/brew" } == "/opt/homebrew/bin/brew")
+        #expect(Updates.brewPath { $0 == "/usr/local/bin/brew" } == "/usr/local/bin/brew")
+        // Apple Silicon first where a machine somehow has both.
+        #expect(Updates.brewPath { _ in true } == "/opt/homebrew/bin/brew")
+        #expect(Updates.brewPath { _ in false } == nil)
+    }
+
+    @Test("Homebrew moves forward and is not offered a way back")
+    func direction() {
+        // One cask, tracking the latest version. `seo-audit@1.33.1` was offered
+        // for years and has never existed, so pressing Downgrade produced
+        // "Error: No casks found for seo-audit@1.33.1". Found by trying it.
+        #expect(Updates.brewCommand(from: Version("1.34.0"), to: Version("1.33.1")) == nil,
+                "there is no cask to go back to")
+        #expect(Updates.brewCommand(from: Version("1.34.0"), to: Version("1.34.0")) == nil,
+                "and nothing to do when it is the one already installed")
+        #expect(Updates.brewCommand(from: Version("1.33.1"), to: Version("1.34.0"))
+                == "brew update && brew upgrade --cask seo-audit")
+    }
+
+    @Test("the tap is refreshed before it is asked to upgrade")
+    func refreshesFirst() {
+        // This app hears about a release from GitHub. Homebrew hears about it
+        // from its own clone of the tap, refreshed by an auto-update that runs
+        // at most once a day — so for up to twenty-four hours the two disagree,
+        // and `brew upgrade` answers "the latest version is already installed".
+        //
+        // Found by pressing Update on a real 1.36.0 with 1.38.0 published: the
+        // banner was right, Homebrew was stale, nothing moved, and the process
+        // exited 0 so nothing reported a failure.
+        let steps = Updates.brewSteps(from: Version("1.36.0"), to: Version("1.38.0"))
+
+        #expect(steps.count == 2)
+        #expect(steps.first == ["update"], "the tap is refreshed first, or the upgrade is a no-op")
+        #expect(steps.last == ["upgrade", "--cask", "seo-audit"])
+
+        // And nothing to do is still nothing to do — an update step alone would
+        // be a command that runs and changes nothing.
+        #expect(Updates.brewSteps(from: Version("1.38.0"), to: Version("1.38.0")).isEmpty)
+        #expect(Updates.brewSteps(from: Version("1.38.0"), to: Version("1.36.0")).isEmpty)
+    }
+
+    @Test("what runs is what the screen says runs")
+    func arguments() {
+        // Split rather than re-decided: the command on screen and the process
+        // that runs have to be the same upgrade, or the screen is lying.
+        #expect(Updates.brewArguments(for: "brew upgrade --cask seo-audit")
+            == ["upgrade", "--cask", "seo-audit"])
+        #expect(Updates.brewArguments(for: "brew install --cask nurkamol/seo-audit/seo-audit@1.2.0")
+            == ["install", "--cask", "nurkamol/seo-audit/seo-audit@1.2.0"])
+    }
+
+    @Test("output arrives line by line, and the exit status is read either way")
+    func streaming() async {
+        // The part most likely to be wrong in a way nothing notices: an exit
+        // status read before the pipe drains, or a line handler that never
+        // fires. Neither is testable through a button.
+        let seen = Collected()
+        let ran = await Updates.stream(
+            executable: "/bin/sh",
+            arguments: ["-c", "echo one; echo two; echo; echo three"],
+            environment: [:],
+            onLine: { line in seen.add(line) },
+        )
+        guard case .finished(let status, let transcript) = ran else {
+            #expect(Bool(false), "expected it to finish; got \(ran)")
+            return
+        }
+        #expect(status == 0)
+        // `AsyncLineSequence` drops the blank line before this ever sees it,
+        // which is worth knowing rather than assuming: the whitespace guard in
+        // `stream` is for a line of spaces, not for this.
+        #expect(transcript == ["one", "two", "three"], "transcript was \(transcript)")
+        #expect(seen.lines == ["one", "two", "three"])
+    }
+
+    @Test("a failure keeps what the process said about it")
+    func failure() async {
+        let ran = await Updates.stream(
+            executable: "/bin/sh",
+            arguments: ["-c", "echo 'Error: no such cask' >&2; exit 1"],
+            environment: [:],
+            onLine: { _ in },
+        )
+        #expect(ran == .finished(status: 1, transcript: ["Error: no such cask"]))
+    }
+
+    @Test("a program that is not there never started, rather than exiting oddly")
+    func missing() async {
+        let ran = await Updates.stream(
+            executable: "/nowhere/brew",
+            arguments: [],
+            environment: [:],
+            onLine: { _ in },
+        )
+        guard case .neverStarted(let why) = ran else {
+            #expect(Bool(false), "expected it not to start")
+            return
+        }
+        #expect(why.contains("/nowhere/brew"))
+    }
+
+    @Test("Homebrew is handed a PATH it can actually work in")
+    func environment() {
+        let made = Updates.brewEnvironment(prefix: "/opt/homebrew", base: ["PATH": "/existing"])
+        let path = try! #require(made["PATH"])
+        // brew shells out to curl, unzip, xattr and its own Ruby. Without these
+        // an upgrade fails three steps in, puzzlingly.
+        #expect(path.hasPrefix("/opt/homebrew/bin:"))
+        #expect(path.contains("/usr/bin"))
+        #expect(path.contains("/bin"))
+        // And whatever was already there is kept rather than replaced.
+        #expect(path.contains("/existing"))
+
+        // Nobody is watching a subprocess of a window, so it must not stop to
+        // ask anything or spend the upgrade updating itself first.
+        #expect(made["HOMEBREW_NO_AUTO_UPDATE"] == "1")
+        #expect(made["HOMEBREW_NO_ENV_HINTS"] == "1")
+
+        // The Intel prefix is not hard-coded to the Apple Silicon one.
+        let intel = Updates.brewEnvironment(prefix: "/usr/local", base: [:])
+        #expect(try! #require(intel["PATH"]).hasPrefix("/usr/local/bin:"))
     }
 }

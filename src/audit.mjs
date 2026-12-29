@@ -4,14 +4,19 @@ import { bodyKind, parseHtml, parseSitemap } from './parse.mjs';
 import { parseRobots, robotsVerdict } from './robots.mjs';
 import { redirectChecks } from './redirects.mjs';
 import { pageChecks, crossPageChecks, sitemapChecks } from './checks.mjs';
-import { certificateExpiry, siteChecks } from './site.mjs';
+import { certificateExpiry, siteChecks, hostChecks } from './site.mjs';
 import { linkGraph } from './graph.mjs';
 import { compareAgents } from './compare.mjs';
+import { scoreRun } from './score.mjs';
+import { buildLlms } from './llms.mjs';
+import { buildSchema } from './schema.mjs';
 import { searchConsole } from './console.mjs';
 import { applyIgnores, expectationChecks, matchGlob } from './config.mjs';
+import { signatureState } from './signature.mjs';
 import { psiChecks, psiTargets, estimateSeconds } from './psi.mjs';
 import { sectionOf } from './causes.mjs';
 import { rebuild, changedSince } from './sitemap.mjs';
+import { plural, slowerAdvice } from './text.mjs';
 
 /** Sitemap URLs, following a sitemap index one level down.
  *
@@ -19,7 +24,7 @@ import { rebuild, changedSince } from './sitemap.mjs';
  *  sitemap and guessing filenames only works for the conventions you thought
  *  of — Yoast writes `/sitemap_index.xml`, Astro writes `/sitemap-index.xml`,
  *  and both are wrong to assume. */
-async function discover(origin, fetcher, explicit) {
+export async function discover(origin, fetcher, explicit) {
   const tried = [];
   // A 429 is the server saying "ask later", which is not the same as "there is
   // no sitemap here". Reporting absence from a refusal to answer is a false
@@ -52,7 +57,7 @@ async function discover(origin, fetcher, explicit) {
     // rather than per site — a flattened total would report the wrong thing.
     // `locs` as well as the count, because a URL listed in two files of one
     // index cannot be seen from a flattened total.
-    const stat = (url, body, locs) => ({ url, urls: locs.length, bytes: Buffer.byteLength(body), locs });
+    const stat = (url, body, locs, entries = []) => ({ url, urls: locs.length, bytes: Buffer.byteLength(body), locs, mediaOnly: entries.length > 0 && entries.every((e) => e.media) });
 
     if (urls.length) {
       return {
@@ -69,13 +74,21 @@ async function discover(origin, fetcher, explicit) {
       const sub = (await fetcher.chain(child)).final;
       if (!sub.ok) return { urls: [], entries: [], files: [] };
       const parsed = parseSitemap(sub.body);
-      return { ...parsed, files: [stat(child, sub.body, parsed.urls)] };
+      return { ...parsed, files: [stat(child, sub.body, parsed.urls, parsed.entries)] };
     });
-    const all = nested.flatMap((n) => n.urls);
+    // A page listed in two files (a page sitemap and an image sitemap carrying its photos) is one page: crawled
+    // once, or every check that compares pages reports it as a copy of itself. The entry kept is the one with a
+    // lastmod, so an image sitemap's undated copy does not hide the date.
+    const all = [...new Set(nested.flatMap((n) => n.urls))];
     if (all.length) {
+      const byLoc = new Map();
+      for (const e of nested.flatMap((n) => n.entries)) {
+        const had = byLoc.get(e.loc);
+        if (!had || (!had.lastmod && e.lastmod)) byLoc.set(e.loc, e);
+      }
       return {
         urls: all,
-        entries: nested.flatMap((n) => n.entries),
+        entries: [...byLoc.values()],
         files: nested.flatMap((n) => n.files),
         source: candidate,
         tried,
@@ -161,9 +174,61 @@ async function crawlByLinks(origin, fetcher, { limit, concurrency, robotsGroups,
  * @param {string} target site origin, or a sitemap URL
  * @param {{limit?: number, concurrency?: number, sitemap?: string}} opts
  */
+/** Hreflang the sitemap declared, given to the pages it names.
+ *
+ *  Google reads hreflang from the markup **or** from the sitemap, and treats
+ *  them the same. This engine only ever read the markup, so a site that chose
+ *  the sitemap was told "No page declares hreflang" — stated as a fact about
+ *  the site, under checks reported as not applying. A check that could not run
+ *  must say so honestly, and that one was saying something false.
+ *
+ *  Only for a page whose own markup declares none. A page that declares both is
+ *  answering for itself, and quietly merging a second set into it would invent
+ *  a set neither source contains — which is how a reciprocity check starts
+ *  reporting pairs nobody wrote.
+ *
+ *  `from` travels with them so a finding can say where to go and fix it: the
+ *  line to edit is in an XML file, not in the page somebody has open.
+ */
+export function adoptSitemapHreflang(pages, entries = []) {
+  const bare = (url) => url.replace(/\/$/, '');
+  const declared = new Map(
+    entries.filter((e) => e.alternates?.length).map((e) => [bare(e.loc), e.alternates]),
+  );
+  if (!declared.size) return;
+
+  for (const page of pages) {
+    if (!page.doc || page.doc.hreflang.length) continue;
+    const alternates = declared.get(bare(page.url));
+    if (!alternates) continue;
+    page.doc.hreflang = alternates;
+    page.doc.hreflangFrom = 'sitemap';
+  }
+}
+
 export async function audit(target, opts = {}) {
   const started = Date.now();
-  const fetcher = new Fetcher({ concurrency: opts.concurrency ?? 6, userAgent: opts.userAgent });
+  const fetcher = new Fetcher({
+    concurrency: opts.concurrency ?? 6,
+    userAgent: opts.userAgent,
+    // A pause can last minutes on a strict host. Said as it starts, so a run
+    // that has gone quiet reads as waiting rather than as stuck — and so the
+    // event stream a window is reading has something on it.
+    onWait: ({ seconds, status }) =>
+      opts.onProgress?.({
+        phase: 'wait',
+        detail: `HTTP ${status} — the site asked for a slower crawl, waiting ${seconds}s`,
+      }),
+    onPace: ({ platform, lifted }) =>
+      opts.onProgress?.({
+        phase: 'pace',
+        detail: lifted
+          ? 'signed by the store, so not slowed down after all'
+          : platform === 'shopify'
+            ? 'Shopify store — one page at a time, a second apart, because Shopify throttles crawlers'
+            : `${platform} — crawling one page at a time`,
+      }),
+  });
 
   const url = new URL(target);
   const findings = [];
@@ -181,6 +246,50 @@ export async function audit(target, opts = {}) {
   // Referrer-Policy verdict came from a redirect's headers. Three findings,
   // none of them true, on any site that lives at www.
   let origin = url.origin;
+
+  // The store's own permission for this crawl, when there is one. Looked up by
+  // host and adopted for exactly one origin; see signature.mjs for why. A
+  // signature that exists but cannot be used says so, because a crawl that
+  // went out unsigned looks exactly like one that was refused while signed.
+  const trySign = (at) => {
+    const found = opts.signatureFor?.(new URL(at).host) ?? null;
+    if (!found) return null;
+    if (found.error) {
+      findings.push({
+        level: 'warn',
+        id: 'signature-unusable',
+        title: 'The crawler signature could not be used',
+        detail: `${found.error} This run went ahead without it.`,
+        url: at,
+      });
+      return null;
+    }
+    const state = signatureState(found);
+    if (state.expired) {
+      findings.push({
+        level: 'warn',
+        id: 'signature-unusable',
+        title: 'The crawler signature has expired',
+        detail:
+          `It stopped working on ${found.expires.toISOString().slice(0, 10)}. Shopify signatures last at most ` +
+          'three months and cannot be renewed — create a new one under Online Store → Preferences → ' +
+          'Crawler access. This run went ahead without it.',
+        url: at,
+      });
+      return null;
+    }
+    // Said before it is adopted: adopting it can lift a slow-down, and that
+    // line reads as nonsense above the one saying a signature exists.
+    opts.onProgress?.({
+      phase: 'sign',
+      detail: `sending a crawler signature to ${new URL(at).origin} and nowhere else` +
+        (state.days !== null ? ` — it expires in ${plural(state.days, 'day')}` : ''),
+    });
+    fetcher.sign({ origin: at, headers: found.headers });
+    return { origin: new URL(at).origin, expires: found.expires };
+  };
+  let signed = trySign(origin);
+
   const landing = await fetcher.chain(`${url.origin}/`);
   if (landing.final.ok) {
     const settled = new URL(landing.final.url).origin;
@@ -197,6 +306,23 @@ export async function audit(target, opts = {}) {
         url: origin,
       });
       opts.onNote?.(`${origin} redirects to ${settled} — auditing there`);
+      // The signature follows the crawl, or does not: Shopify ties one to a
+      // single domain, so one made for the bare domain does nothing on www.
+      const before = signed;
+      signed = trySign(settled);
+      if (!signed) fetcher.sign(null);
+      if (before && !signed && !findings.some((f) => f.id === 'signature-unusable' && f.url === settled)) {
+        findings.push({
+          level: 'warn',
+          id: 'signature-unusable',
+          title: 'The crawler signature is for the host this one redirects away from',
+          detail:
+            `There is a signature for ${new URL(origin).host}, but it redirects to ${new URL(settled).host}, ` +
+            'which is where the crawl happened. Shopify ties a signature to one domain, so it was not sent. ' +
+            `Create one for ${new URL(settled).host} — the www and bare domains each need their own.`,
+          url: settled,
+        });
+      }
       origin = settled;
     }
   }
@@ -243,7 +369,7 @@ export async function audit(target, opts = {}) {
         ? {
             level: 'error',
             id: 'tls-expired',
-            title: `The TLS certificate expired ${lapsed} day(s) ago`,
+            title: `The TLS certificate expired ${plural(lapsed, 'day')} ago`,
             detail:
               `It ran out on ${new Date(expiresAt).toISOString().slice(0, 10)}, which is why nothing here ` +
               'could be fetched — browsers refuse the site outright. Renew it; nothing else about this ' +
@@ -304,9 +430,9 @@ export async function audit(target, opts = {}) {
       findings.push({
         level: 'info',
         id: 'since',
-        title: `${changed.skipped.length} URL(s) were unchanged since ${opts.since}`,
+        title: `${plural(changed.skipped.length, 'URL')} were unchanged since ${opts.since}`,
         detail:
-          `The sitemap says ${changed.changed.length} page(s) changed on or after ${opts.since}` +
+          `The sitemap says ${plural(changed.changed.length, 'page')} changed on or after ${opts.since}` +
           (changed.unknown.length
             ? `, and ${changed.unknown.length} carry no lastmod and were checked anyway — not knowing ` +
               'when a page changed is not evidence that it did not'
@@ -339,7 +465,7 @@ export async function audit(target, opts = {}) {
     findings.push({
       level: 'info',
       id: 'excluded',
-      title: `${excluded.length} URL(s) were excluded by --exclude`,
+      title: `${plural(excluded.length, 'URL')} were excluded by --exclude`,
       detail:
         `${patterns.join(', ')} matched ${excluded.length} of the ${considered.length} URLs considered, ` +
         `so ${wanted.length} were left to check. This is a fact about the run, not about the site — ` +
@@ -397,8 +523,8 @@ export async function audit(target, opts = {}) {
             detail:
               `Tried: ${tried.join(', ')}. The server answered HTTP 429 — "ask later" — so this run ` +
               'never saw whether a sitemap is there, and followed links from the homepage instead, ' +
-              `reaching ${pages.length} page(s). This is a fact about the crawl, not about the site. ` +
-              'Run it again with a lower --concurrency, or pass --sitemap <url>.',
+              `reaching ${plural(pages.length, 'page')}. This is a fact about the crawl, not about the site. ` +
+              `${slowerAdvice(fetcher.platform, { signed: Boolean(fetcher.signed) })} Or pass --sitemap <url>.`,
             url: origin,
           }
         : {
@@ -423,7 +549,7 @@ export async function audit(target, opts = {}) {
               title: 'Nothing was read — the server rate limited this run',
               detail:
                 'Every request came back HTTP 429, so no page was read and nothing below is a ' +
-                'statement about the site. Wait, then run it again with a lower --concurrency. ' +
+                `statement about the site. Wait, then try again. ${slowerAdvice(fetcher.platform, { signed: Boolean(fetcher.signed) })} ` +
                 'Two runs back to back against the same host will do this on their own.',
               url: origin,
             }
@@ -442,6 +568,8 @@ export async function audit(target, opts = {}) {
 
   onProgress?.({ phase: 'crawl', detail: `${pages.length} pages in ${((Date.now() - started) / 1000).toFixed(1)}s` });
 
+  adoptSitemapHreflang(pages, entries);
+
   for (const page of pages) findings.push(...pageChecks(page, opts.limits));
   // Click depth is measured from the homepage, and a sitemap need not list it.
   // Fetched here only when the crawl did not already have it, and the fetcher
@@ -458,7 +586,7 @@ export async function audit(target, opts = {}) {
   // far it is from the homepage, is the difference between a list of problems
   // and a list of work worth doing.
   const graph = linkGraph(pages.filter((p) => p.doc && p.res.ok), home);
-  findings.push(...crossPageChecks(pages, { limits: opts.limits, truncated, home, graph }));
+  findings.push(...crossPageChecks(pages, { limits: opts.limits, truncated, home, graph, platform: fetcher.platform, signed: Boolean(fetcher.signed) }));
   // The same pages, asked for by somebody else. Only when asked for: it doubles
   // the request cost of every page it looks at.
   if (opts.compareAs) {
@@ -477,6 +605,18 @@ export async function audit(target, opts = {}) {
   findings.push(
     ...(await siteChecks(origin, fetcher, pages, { ...opts, sitemapUrls: urls, bySitemap })),
   );
+
+  // What else is on this domain — a leaked staging copy, a subdomain whose
+  // CNAME points at a service that is gone, a second host serving the same
+  // site. Only when asked: it is a slow third-party lookup plus one per
+  // candidate host, and a crawl should not quietly spend that.
+  let hosts = null;
+  if (opts.hosts) {
+    onProgress?.({ phase: 'hosts', detail: 'asking certificate transparency what else is on this domain' });
+    const swept = await hostChecks(origin, fetcher, { ...opts, onProgress });
+    findings.push(...swept.findings);
+    hosts = swept.hosts;
+  }
 
   // A migration's redirect map, checked against the live site. Only when one
   // is handed over: there is nothing to infer here, and guessing at old URLs
@@ -501,7 +641,7 @@ export async function audit(target, opts = {}) {
     findings.push(...notes);
     if (targets.length) {
       opts.onNote?.(
-        `measuring ${targets.length} page(s) with PageSpeed Insights — about ` +
+        `measuring ${plural(targets.length, 'page')} with PageSpeed Insights — about ` +
           `${Math.ceil(estimateSeconds(targets.length) / 60)} min …`,
       );
       findings.push(...(await psiChecks(targets, { strategy: opts.psiStrategy, onProgress })));
@@ -518,10 +658,23 @@ export async function audit(target, opts = {}) {
       id: 'rate-limit-slowed',
       title: 'The crawl was slowed down to get through',
       detail:
-        `The server answered HTTP 429 — asking for a slower crawl — ${fetcher.rateLimited} time(s), so ` +
-        `requests were paused and the concurrency came down to ${fetcher.concurrency}. This is not a ` +
-        'finding about the site — it explains the elapsed time, and any page reported as rate-limited ' +
-        'was not read at all. Pass a lower --concurrency to get through cleanly.',
+        `The server asked for a slower crawl ${plural(fetcher.rateLimited, 'time')}, so requests were ` +
+        `paused for as long as it asked and the concurrency came down to ${fetcher.concurrency}. This is not ` +
+        'a finding about the site — it explains the elapsed time, and any page reported as rate-limited ' +
+        'was not read at all. ' +
+        // On Shopify a lower --concurrency is advice that cannot help: the crawl
+        // is already at one. Since 30 May 2026 Shopify limits unsigned crawlers
+        // most strictly, and the sanctioned way past that is a signature the
+        // store creates for its own audits.
+        (fetcher.platform === 'shopify' && fetcher.signed
+          ? 'A crawler signature was sent and the store still refused. Shopify says that means it is not ' +
+            'valid here: expired, made for the other one of the www and bare domains, or not copied whole.'
+          : fetcher.platform === 'shopify'
+            ? 'This is a Shopify store, and Shopify limits unsigned crawlers strictly however slowly they ' +
+              'go. If the store is yours, a crawler signature lifts that: create one under Online Store → ' +
+              `Preferences → Crawler access and save it as ~/.config/seo-audit/signatures/${new URL(origin).host}.txt, ` +
+              'or pass it with --signature <file>.'
+            : 'Pass a lower --concurrency to get through cleanly.'),
       url: origin,
     });
   }
@@ -599,7 +752,7 @@ export async function audit(target, opts = {}) {
       findings.push({
         level: 'warn',
         id: 'sitemap-not-indexable',
-        title: `${contradictions.length} sitemap URL(s) will not be indexed`,
+        title: `${plural(contradictions.length, 'sitemap URL')} will not be indexed`,
         detail:
           `${contradictions.slice(0, 3).map((p) => `${p.url} (${why(p)})`).join(', ')}` +
           `${contradictions.length > 3 ? `, and ${contradictions.length - 3} more` : ''}. A sitemap is a ` +
@@ -627,15 +780,85 @@ export async function audit(target, opts = {}) {
     sitemap = rebuild(pages, kept, {
       entries,
       truncated,
-      rateLimited: kept.filter((f) => f.id === 'rate-limited').length,
+      rateLimited: kept.filter((f) => f.id === 'rate-limited' || f.id === 'crawler-blocked').length,
+      platform: fetcher.platform,
+      signed: Boolean(fetcher.signed),
       allowed: (url) => robotsVerdict(groups, new URL(url).pathname).allowed,
     });
   }
 
+  // What this run was in a position to check at all. A site with no images has
+  // not passed the alt-text check and a run without --psi has not passed the
+  // performance ones, and a score that counted either as a pass would hand out
+  // free points for doing less. Worked out here because this is the only place
+  // that has both the crawl and the options — a front end reading the JSON
+  // gets it in `meta` rather than guessing.
+  const some = (fn) => pages.some((p) => p.doc && fn(p.doc));
+  const applicable = {
+    images: some((d) => d.images.length > 0),
+    hreflang: some((d) => d.hreflang.length > 0),
+    // A link into a page the crawl holds, pointing at a named place in it.
+    // Both halves are needed: a link to a fragment on a page nobody fetched
+    // cannot be judged, and saying the check passed would be a free point.
+    anchors: (() => {
+      const held = new Set(pages.filter((p) => p.doc && p.res.ok).map((p) => p.url.replace(/\/$/, '')));
+      return some((d) => (d.links?.fragments ?? []).some((l) => held.has(l.to.replace(/\/$/, ''))));
+    })(),
+    jsonld: some((d) => d.jsonld.length > 0),
+    ogImage: some((d) => Boolean(d.og['og:image'])),
+    twitterImage: some((d) => Boolean(d.twitter['twitter:image'])),
+    fingerprints: some((d) => d.fingerprint !== null),
+    multipage: pages.length > 1,
+    https: origin.startsWith('https:'),
+    // Certificates need a TLS socket. Node has one; the Workers runtime does
+    // not, and says so by handing in a reader that returns nothing.
+    tls: origin.startsWith('https:') && opts.readCertificateExpiry === undefined,
+    sitemap: Boolean(source),
+    // Only a site that serves llms.txt can contradict it. `llms-missing` is
+    // emitted exactly when it is absent, so the run already knows.
+    llmsTxt: !kept.some((finding) => finding.id === 'llms-missing'),
+    expect: Boolean(opts.expect?.length),
+    psi: Boolean(opts.psi?.length),
+    // Field data is Google's, not ours: it exists for a page or it does not,
+    // and PageSpeed says which by returning nothing. One page short of it is
+    // enough to leave the whole family out — under-counting is the honest way
+    // round, since the alternative scores a page on data it never had.
+    psiField: Boolean(opts.psi?.length) && !kept.some((f) => f.id === 'psi-no-field-data'),
+    redirects: Boolean(opts.redirects),
+    external: Boolean(opts.checkExternal),
+    compareAs: Boolean(opts.compareAs),
+    // Asked for and answered are different things. A run with --hosts whose
+    // certificate transparency lookup failed has not checked these, and
+    // `hosts-not-checked` says so in the report; scoring them as passed would
+    // hand out credit for a lookup that never happened.
+    hosts: Boolean(opts.hosts) && hosts !== null,
+  };
+
+  // The llms.txt this site should have had, from the same crawl and by the
+  // same rule as the sitemap: nothing invented, and a refusal rather than a
+  // file built from a fraction of the site.
+  const llms = opts.writeLlms
+    ? buildLlms(pages, { origin, truncated, rateLimited: kept.filter((f) => f.id === 'rate-limited' || f.id === 'crawler-blocked').length, platform: fetcher.platform, signed: Boolean(fetcher.signed) })
+    : null;
+
+  // The structured data this site could add, from what it already says and
+  // nothing else. Same refusals, and a fourth rule of its own: every value is
+  // a string this crawl read off this site.
+  const schema = opts.writeSchema
+    ? buildSchema(pages, { origin, truncated, rateLimited: kept.filter((f) => f.id === 'rate-limited' || f.id === 'crawler-blocked').length, platform: fetcher.platform, signed: Boolean(fetcher.signed) })
+    : null;
+
   return {
     findings: kept,
     ...(sitemap ? { sitemap } : {}),
+    ...(llms ? { llms } : {}),
+    ...(schema ? { schema } : {}),
+    // How much of the checklist this site passes. Computed here so that the
+    // terminal, the Markdown, the HTML, the window and the extension all show
+    // one number rather than five arithmetics that drift apart.
+    score: scoreRun(kept, { pages: pages.length, applicable }),
     meta: {
+      applicable,
       ignored,
       origin,
       pages: pages.length,
@@ -644,6 +867,13 @@ export async function audit(target, opts = {}) {
       ms: Date.now() - started,
       date: new Date().toISOString().slice(0, 10),
       sitemap: source,
+      // Whether the crawl carried the store's signature, and until when. The
+      // values themselves never leave the fetcher.
+      ...(signed && fetcher.signed ? { signed: { expires: signed.expires?.toISOString() ?? null } } : {}),
+      // The inventory behind the host findings. Absent unless --hosts asked
+      // for it, so a report that does not mention other hosts is one that was
+      // never asked to look rather than one that looked and found none.
+      ...(hosts ? { hosts } : {}),
     },
   };
 }
@@ -662,7 +892,27 @@ export async function audit(target, opts = {}) {
  *  different crawl from the one that runs is worse than no preview. */
 export async function preview(target, opts = {}) {
   const started = Date.now();
-  const fetcher = new Fetcher({ concurrency: opts.concurrency ?? 6, userAgent: opts.userAgent });
+  const fetcher = new Fetcher({
+    concurrency: opts.concurrency ?? 6,
+    userAgent: opts.userAgent,
+    // A pause can last minutes on a strict host. Said as it starts, so a run
+    // that has gone quiet reads as waiting rather than as stuck — and so the
+    // event stream a window is reading has something on it.
+    onWait: ({ seconds, status }) =>
+      opts.onProgress?.({
+        phase: 'wait',
+        detail: `HTTP ${status} — the site asked for a slower crawl, waiting ${seconds}s`,
+      }),
+    onPace: ({ platform, lifted }) =>
+      opts.onProgress?.({
+        phase: 'pace',
+        detail: lifted
+          ? 'signed by the store, so not slowed down after all'
+          : platform === 'shopify'
+            ? 'Shopify store — one page at a time, a second apart, because Shopify throttles crawlers'
+            : `${platform} — crawling one page at a time`,
+      }),
+  });
   const asked = new URL(target);
 
   let origin = asked.origin;
@@ -717,6 +967,8 @@ export async function preview(target, opts = {}) {
     redirected,
     reachable: fetcher.reachable,
     rateLimited: Boolean(rateLimited),
+    // So the advice for a refused preview can be the right one for the host.
+    platform: fetcher.platform,
     sitemap: source,
     tried,
     listed: urls.length,

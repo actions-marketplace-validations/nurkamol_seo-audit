@@ -3,6 +3,1247 @@
 Notable changes. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- **A page in both a page sitemap and an image sitemap was audited twice.** The
+  image sitemap that lists one entry per page with its photos inside (EmDash's
+  `sitemap/media.xml`) repeats pages the page sitemap already lists. Each was
+  crawled twice and reported as a duplicate title, description and content of
+  itself, plus "listed more than once". URLs from all files of an index are now
+  crawled once (the dated entry wins), and a file whose every entry carries
+  `<image:image>`/`<video:video>` and whose every page is listed elsewhere is
+  read as an image sitemap. A post sitemap with images (Yoast) is still a list
+  of pages and its duplicates are still reported.
+
+## [1.42.1] — 2026-11-15
+
+### Fixed
+- **A signed Shopify crawl still went at one page a second.** A store's bare
+  domain is usually a redirect to `www.`, and Shopify answers that redirect —
+  so the slow-down for an unsigned Shopify crawl began on the very first
+  response, before the signature for `www.` could be adopted, and nothing
+  lifted it afterwards. Adopting a signature now lifts a slow-down that was
+  applied on suspicion, and says so; one earned by an actual refusal stays,
+  signed or not. Found on the first real signed run: 6 pages in 14.7 seconds
+  before, 10 in 4.5 after.
+
+- **A signed run with nothing refused was told to go and get a signature.** The
+  note on a crawl too short to look for orphans appended advice about refused
+  pages whether or not any were — and, on a Shopify store, that advice said to
+  create a crawler signature to a store that had just used one. It now speaks
+  only when pages were refused, says how many, and on a signed Shopify run says
+  the true thing: the signature was not accepted.
+
+## [1.42.0] — 2026-11-15
+
+### Added
+- **A Shopify store's owner can let its own audit through.** Since 30 May 2026
+  Shopify gives unsigned crawlers its strictest limits, and slowing down does
+  not get a full product crawl past them. The sanctioned way is Web Bot Auth: a
+  signature the owner creates under Online Store → Preferences → Crawler
+  access. Save its two values as `~/.config/seo-audit/signatures/<host>.txt`
+  and every front end on the machine uses it for that host — the window
+  included, without a field for pasting credentials into — or name a file for
+  one run with `--signature`. The Action takes it as a `signature` input, from a
+  secret, written to a file only the runner can read and deleted afterwards.
+
+  It is a credential and is handled as one. It goes to the one origin it was
+  made for and nowhere else: not to outbound links, the CDN, the same host over
+  `http`, or the bare domain when it was made for `www.`. It never appears in a
+  report, a kept run or a progress line; the report records only that the crawl
+  was signed and until when. An expired signature is not sent and the run says
+  so; one made for the host a store redirects away from is not sent either, and
+  the run says that too, because a crawl that went out unsigned looks exactly
+  like a signed one being refused. A named `--signature` file is refused for a
+  portfolio or `--serve`, where it would reach every site audited. The file
+  holds the three signature headers and nothing else — this is not a way to send
+  arbitrary headers.
+
+  A signed crawl is not slowed down up front the way an unsigned Shopify crawl
+  is, because the store has asked for it and Shopify gives signed traffic
+  higher limits; every back-off still applies the moment anything is refused.
+  The crawler still sends its own user agent: a signature is permission, not a
+  disguise.
+
+- **Links to a section inside a page are checked against what is there.**
+  `/guide#installing` resolves perfectly when `installing` has been renamed:
+  the page loads and the reader is left at the top of it, having asked for
+  something specific. Neither page is wrong on its own, which is why it
+  survives — it takes something holding the link and the target at once, and a
+  renamed heading breaks every link to it across the site in one go. Same-page
+  links are checked the same way, because a table of contents breaks exactly
+  like this.
+
+  Two guards, because a false positive here would be cheap to produce and
+  expensive to have: a target the crawl never fetched is not judged at all, and
+  a target that declares **no** ids anywhere is a page that builds them after
+  load — a single-page app — so nothing pointing into it is reported either.
+  `#top` needs no element, `#:~:text=` names words rather than an id, and both
+  are dropped before anything is counted. A percent-encoded fragment is matched
+  against the decoded id, the way a browser does.
+
+  Ran clean against jekyllrb.com, 11ty.dev and eslint.org — the check applied
+  on all three and found nothing, which is the result a conservative check
+  should give on sites that get this right.
+
+### Fixed
+- **A Shopify store's bot protection was reported as the store being broken.**
+  Since 30 May 2026 Shopify gives unsigned crawlers its strictest limits, and a
+  product page this tool asked for came back `403`, from Cloudflare, titled
+  "Access denied". That went through the ordinary check as *error: Page did not
+  return 200* — a sentence about a page every visitor and Google are served
+  normally. Bot protection is now recognised by its own evidence and reported
+  as **not checked** (`crawler-blocked`): Cloudflare's documented
+  `cf-mitigated: challenge` header, Shopify's "Your connection needs to be
+  verified" interstitial, a Cloudflare "Access denied" or "you have been
+  blocked" page, and Shopify's `430` Security Rejection. A site's own `403`
+  without those is still a finding. A `200` is never classified from its body,
+  because Cloudflare puts challenge scripts into ordinary pages on sites
+  running bot detection, and skipping those would hide real pages.
+
+  The corrected sitemap, llms.txt and structured data now refuse when pages
+  were blocked, as they already did when pages were rate limited. Without that,
+  the sitemap — which leaves out anything that did not answer 200 — would have
+  been written with every blocked product deleted from it.
+
+- **It came back too soon after a `429`.** Shopify now sends `Retry-After: 60`
+  (body `local_rate_limited`) and this capped every wait at 30 seconds, which
+  only guaranteed being refused again — the comment beside the cap said
+  Shopify sent no header at all, which stopped being true. Retry-After is now a
+  minimum: honoured in full, doubled if a request after it is refused too,
+  capped at five minutes.
+
+- **A throttled crawl spent its retries in a single second, then gave up.** A
+  retry ran inside the slot it already held, so after a pause every request in
+  flight retried at once and was refused at once, and after twenty refusals in
+  the whole run every remaining page was handed back unread. Now a refusal
+  drops the concurrency to one and spaces request starts a second apart, which
+  is what actually keeps retries from leaving together; being asked to wait no
+  longer uses up a page's ordinary retries; and the crawl stops asking a host
+  only after four refusals **in a row**, at which point the rest of its pages
+  report themselves as not checked straight away, so a run ends with what it
+  read instead of timing out with nothing.
+
+  A Shopify store is crawled one page at a time, a second apart, from the first
+  response that says it is Shopify — the home page and the sitemaps are
+  answered normally, so this happens before the product pages are asked for.
+  When a Shopify crawl is still refused, the report says the honest thing:
+  Shopify limits unsigned crawlers however slowly they go, and the store's
+  owner can lift that with a crawler signature (Online Store → Preferences →
+  Crawler access). Nothing in a Shopify report advises a lower `--concurrency`
+  any more — seven places did, across the orphan and host-variant notes, the
+  refused sitemap, llms.txt and structured data, the "nothing was read" note
+  and the preview — because the crawl is already at one, and that advice sent
+  people round a loop with no end. One sentence now gives the advice
+  everywhere, and on a Shopify store it points at the signature instead.
+
+- **The macOS window said "The request timed out." on a run that was only
+  waiting.** It reads the engine's progress through `URLSession`, which gives up
+  after sixty seconds without a byte, and the engine sent nothing while it sat
+  out a sixty-second pause. The event stream now carries a heartbeat every
+  fifteen seconds, and every pause is announced as it starts — "the site asked
+  for a slower crawl, waiting 60s" — so a quiet run reads as waiting in every
+  front end rather than as stuck in one.
+
+## [1.41.0] — 2026-09-26
+
+### Added
+- **The Raycast extension runs on Raycast for Windows.** Nothing in it needed
+  native code, so this was three macOS assumptions rather than a port:
+  - **Recent Reports read `~/Library/Application Support` on every platform.**
+    That folder does not exist on Windows, so the list would have been empty
+    beside a desktop app full of runs in `%APPDATA%\seo-audit`. The extension
+    now carries its own copy of the engine's `libraryRoot()`, and a test
+    compares the two on macOS, Windows and Linux. A copy rather than an import
+    because `src/library.mjs` is not an exported subpath, and exporting it would
+    have made this wait for an engine release.
+  - **Every shortcut was written with `cmd`.** Raycast drops those on Windows
+    with no warning. The action is still in the menu, but the shortcut in the
+    README does nothing. They now go through one helper that says `⌘` on a Mac
+    and `Ctrl` on Windows, and a test fails on a bare one. The exception is
+    **Open Extension Preferences**, which keeps `⌘,` on a Mac and has no
+    shortcut on Windows: Raycast keeps `Ctrl+,` for its own settings, so the
+    action never fired. The first Windows tester found that, and reached the
+    preferences through `Ctrl+K` instead. A test fails if `Ctrl+,` is bound
+    again.
+  - **"Open the SEO Audit App" launched `/Applications/SEO Audit.app`** even when
+    the app it had found was in `~/Applications`. It now opens whichever copy it
+    found, including the Windows shell's `seo-audit.exe`, per user or per machine.
+
+  `@raycast/api` moves to 1.104, the first line with Windows in it, and the
+  React and Node types to the versions it names as peers.
+  [docs/raycast.md](docs/raycast.md) explains how to run the extension from a
+  checkout on either platform while the Store listing is in review.
+
+- **Every released bundle can be traced to the build that made it.** The
+  Windows and Linux bundles now carry a signed build provenance attestation,
+  written by `actions/attest` in the tagged build before the upload, so
+  `gh attestation verify <file> --repo nurkamol/seo-audit` answers "did this
+  come from that tag" without anybody being taken at their word. Subject paths
+  are per runner rather than one list of globs for both, because neither should
+  be handed a pattern for bundles it does not build. Release builds only: an
+  attestation for a file nobody can download proves nothing to anybody.
+
+  `actions/attest` rather than `actions/attest-build-provenance`, which as of
+  v4 is a wrapper over it and says new workflows should use it directly. The job
+  asks for `id-token` and `attestations` and not `artifact-metadata` — that one
+  is for the storage record a registry push creates, and this attaches files to
+  a release.
+
+### Fixed
+- **Two files said Search Console had never run against the live API.** It has,
+  since 1.36.0, and the extension has shipped the checkbox and the property
+  field since. `raycast/README.md` listed it under "Not here, and why" — the
+  Store listing text contradicting the extension's own settings — and
+  `ROADMAP.md` carried a paragraph saying the same beside the entry marking the
+  live run done. Both now say what is true. A caveat that outlives what it was
+  about is how a file stops being worth reading.
+
+- **A site that declared hreflang in its sitemap was told it declared none.**
+  Google reads hreflang from the markup **or** from the XML sitemap and treats
+  them the same; this read only the markup. So all six hreflang checks were
+  reported as not applying, under the sentence "No page declares hreflang" —
+  stated as a fact about the site, on sites where it was false. A check that
+  could not run has to say why, and that reason has to be true.
+
+  `parseSitemap()` now reads the `<xhtml:link rel="alternate" hreflang>`
+  entries inside each `<url>` block, and `adoptSitemapHreflang()` gives them to
+  the page that `<loc>` names — only where the page's own markup declares none,
+  because a page that declares both is answering for itself and merging a
+  second set in would invent one neither source contains. Where a set was
+  adopted, the finding says so and names the sitemap as the file to fix: the
+  line to edit is not in the template somebody has open.
+
+  Found by reading the code rather than by a report, and confirmed against
+  deepl.com, whose pages carry no hreflang at all and whose sitemap carries all
+  of it. Before: five checks "did not apply". After: five checks pass.
+
+- **"Nothing leaves the machine" was not true of the Windows app, and winget
+  asked about it.** The sentence shipped in the installer's own metadata and in
+  the winget manifest, and the shell asks `api.github.com` for new versions;
+  PageSpeed Insights and Search Console are opt-in calls to Google, and `--hosts`
+  reads certificate transparency. A moderator on
+  [microsoft/winget-pkgs#426217](https://github.com/microsoft/winget-pkgs/pull/426217)
+  asked what the update check was doing, which was a fair question to ask of a
+  flat claim. What is actually true — the crawl runs on your machine and results
+  are never sent to the publisher — is what `longDescription` and the manifest
+  say now, and the outbound calls are named rather than implied. The same PR
+  also refused 1.38.1 as untraceable: its `-setup.exe` was uploaded six hours
+  after the rest of that release rather than by the tagged build, which
+  `desktop/README.md` now says to check before submitting.
+
+- **The Store submission was held on a dependency nothing in `src/` imported.**
+  Raycast requires every dependency the manifest declares to be imported by a
+  file under `src/`, and `@nurkamol/seo-audit` was only reached through
+  `lib/engine.ts`. It built and ran, and the review bot marked it a merge
+  blocker anyway. The typed wrapper is now `src/engine.ts`, and a test fails on
+  any declared dependency `src/` never imports. The test that engine subpaths
+  are really exported used to scan only `lib/`, so it now covers `src/` too;
+  otherwise the move would have quietly taken two imports out of it.
+
+- **The updater reported "Installed" for an upgrade that upgraded nothing.**
+  `brew upgrade --cask` exits 0 when it believes the cask is already current,
+  and the window took that as success: it said **Installed**, offered
+  **Relaunch**, and Relaunch faithfully reopened the version that was already
+  there. An updater that reports a success it did not have is worse than one
+  that fails loudly, and this one sent somebody round the same loop twice.
+
+  Homebrew is now asked what it actually has once the steps finish, and a
+  version that has not moved is reported as the stale tap it almost always is.
+  Read from `brew list --cask --versions` rather than from the bundle on disk,
+  because the app doing the asking is not necessarily the one the cask
+  installed — somebody running a build from a checkout would otherwise be told
+  every upgrade had failed. A question that cannot be answered is never
+  reported as a failure.
+
+- **The cask printed a deprecation warning on every `brew` command.** The `url`
+  stanza carried `verified:`, which Homebrew now works out for itself. Removed,
+  along with two stanza-ordering complaints from `brew style`.
+
+  `postflight` stays as it is, and that is a decision rather than an oversight:
+  Homebrew deprecates the block form, but its own `brew style` reports this one
+  as *not* autocorrectable — the declarative steps model file operations and
+  this runs a command. The legacy form still works for a third-party tap, so
+  the choice was a warning on `brew` output or a cask that might not install at
+  all. It is written down in the cask beside the block.
+
+## [1.40.1] — 2026-09-07
+
+### Fixed
+- **Relaunch did nothing in the versions window.** The same button in the
+  update notice worked, and the two call the identical `relaunch()` — the only
+  difference is that one is inside a `.sheet`. A sheet holds its parent window,
+  and the terminate asked for from inside one never took effect, so the app sat
+  there having already scheduled a `sleep 1.5; open` that would have brought the
+  *old* bundle forward if it ever had.
+
+  `relaunch()` now ends any open sheet and asks for the terminate a turn of the
+  run loop later, since `endSheet` finishes asynchronously. Done in the one
+  place rather than at the two call sites, so a third cannot reintroduce it.
+
+  Reported from the window; the mechanism is AppKit's and is reasoned rather
+  than reproduced in a test — a modal session is not something `swift test` can
+  stand up. The change is a no-op on the path that already worked, which has no
+  sheet to end.
+
+- **Downloading an older version from the versions window looked like a dead
+  button.** It was not dead: the download ran, unpacked and finished, and the
+  window said nothing about any of it. The zip route reports through
+  `downloadState` and that sheet rendered only `upgradeState`, so progress,
+  failure and completion all landed in a state nothing there was watching — and
+  because the sheet covers the main window, the one place that *does* render it
+  was hidden behind the sheet.
+
+  Only downgrades looked broken, and that is the tell: a Homebrew upgrade goes
+  through `upgradeState`, which the sheet did render. The derived asset URL was
+  never at fault — `seo-audit-1.39.0-macos.zip` answers 200.
+
+  The sheet now shows the download the way the main window does: a progress
+  bar, *Unpacking…*, then **Downloaded** with a **Show in Finder** button. Both
+  states' failures are read, since each keeps its own reason.
+
+## [1.40.0] — 2026-09-07
+
+### Added
+- **The "Not checked" rows you can press.** A skipped check has two very
+  different causes and only one of them is anybody's to fix: *"No page declares
+  hreflang"* is a fact about the site, and *"Outbound links were not checked"*
+  is a run that was not asked to. The engine now says which is which — a skipped
+  check carries `enabledBy` naming the flag that would let it run, where one
+  exists — and the Raycast extension turns those rows into a **Run Again with
+  This Check** action that re-runs with it switched on.
+
+  Only three qualify: `--check-external`, `--hosts` and `--psi`. `--redirects`
+  and `--compare-as` are deliberately absent even though both are flags: one
+  needs a file only the person who did the migration has, and the other needs a
+  second identity to fetch as. A button that cannot be pressed without an
+  argument is worse than no button.
+
+  The engine names the flag rather than each front end parsing it out of the
+  prose in the skip reason, and a test asserts every flag it offers is one the
+  CLI actually parses.
+
+### Fixed
+- **Raycast commands were dying with "Command Out of Memory".** A Raycast
+  command gets a 100MB JS heap, and the extension let the pages-per-run
+  preference go to 5,000. A crawl holds every page it has read until the
+  cross-page checks are done: measured on a content-heavy site, 25 pages peaked
+  at 36MB of live heap, 40 at 60MB, and 100 at **95.6MB** — killed mid-run
+  before it could report anything. The setting offered a range the worker could
+  not survive.
+
+  The ceiling is now 40, which measured at 60MB live on that same worst-case
+  site and leaves room for React, the Raycast API and the finished report in the
+  same heap. 60 was tried first and reached 72MB — survivable on a good day, and
+  a good day is not worth shipping as a requirement. The engine has no such
+  limit; the terminal and the macOS app run the same crawl with the whole
+  machine behind it, which is what that preference has always said big sites are
+  for.
+
+- **The fetcher cached a response body for every request, including the ones
+  nothing reads twice.** The cache is there so a URL is never fetched twice
+  across checks, and for the link sweep, the image sweep and the social-image
+  sweeps that means remembering a status and a content-type. Keeping the bodies
+  as well made the cache the largest live object in the process. Sweeps now ask
+  for `keepBody: false` and the body is dropped on the way *into* the cache,
+  never on the way out — whoever fetched it reads it in full, and only a second
+  reader of the same URL sees an empty one. Resident memory on a 403-request run
+  went from 103MB to 66MB.
+
+  Not the whole story, and the rest is written down rather than left implied:
+  the largest remaining retainer is the raw HTML of every crawled page, which
+  `mixed-content` scans and which therefore cannot simply be dropped after
+  parsing. Moving that scan into `parseHtml` would let it go, and would raise
+  the ceiling above 40. That is a change to the parser and is not being made in
+  the same breath as this one.
+- **The desktop app saved every export as a file called `export`, with no
+  extension.** ([#2](https://github.com/nurkamol/seo-audit/issues/2)) The
+  reporter noticed the web version was fine, and that is the whole diagnosis:
+  the server has always sent a correct `content-disposition`, and a browser
+  reads it. Tauri's download handler is given a URL and no response headers, so
+  `download_name()` takes the last path segment — and every link ended in
+  `/export`.
+
+  Fixed by putting the file name in the path:
+  `/reports/<id>/export/seo-audit-example.com-2026-09-07.md?as=markdown`. Not in
+  the Rust, because a header the handler never receives cannot be made to
+  arrive, and because a URL that names what it returns is better for every
+  client — a browser still prefers the header, and `curl -O` now writes the
+  right name too. `?as=` still decides the format; the name in the path is
+  decoration and never overrules it. The bare `/export` form still routes,
+  because people bookmark these.
+
+  Pinned from both ends: the served link is asserted in `test/worker.test.mjs`
+  and the URL shape it produces is asserted against `download_name()` in
+  `main.rs`, so neither half can drift without the other failing.
+
+## [1.39.0] — 2026-09-07
+
+### Added
+- **`--hosts`: the rest of the domain.** Every check until now audited the site
+  it was pointed at. This asks a different question — what *else* is on this
+  domain, and is any of it damaging the site that was. Three findings, all of
+  them invisible to a crawl of the site itself:
+
+  - `staging-indexable` (warning) — a host whose leftmost label names an
+    environment, answering 200 with HTML, with nothing keeping it out of the
+    index. A staging copy Google can reach competes with production for its own
+    results and publishes whatever is being tested on it.
+  - `subdomain-takeover` (error) — a CNAME whose target does not resolve. The
+    provider released the name; anybody can register it and serve from a host on
+    the domain, which inherits its reputation.
+  - `duplicate-host` (warning) — a second host serving the same site again,
+    bodies compared rather than titles, splitting every signal the site earns.
+
+  Discovery is certificate transparency and verification is DNS plus a request,
+  and that split is the whole design. The log is the only free, keyless source of
+  hostnames and a terrible list of live ones — 3,425 names for one large domain,
+  roughly three thousand of them dead for years. So nothing from the log is ever
+  reported: it produces candidates, and a lookup and a fetch decide which are
+  facts. Names are collapsed by *shape* — every run of digits becomes `#`, at
+  most two per shape — which empties a numbered fleet without a hand-written
+  blocklist of somebody's naming convention.
+
+  The staging check is deliberately narrow, and every clause earns its place. It
+  is silent on a host that says `noindex`, disallows crawling in its own
+  robots.txt, canonicalises to production, or redirects there — all four are
+  somebody having thought about this. `beta.` and `demo.` are not in the
+  environment list: companies ship both as products, and reporting somebody's
+  live beta as a leak is the false positive that gets a whole report closed.
+
+  A run also carries an **inventory** — every host, its address, and what it
+  serves, with the nameservers, mail and SPF/DMARC records — printed whether or
+  not anything was wrong with it, in the terminal, the Markdown, the HTML, the
+  macOS window and Raycast. When the log does not answer, the report says
+  `hosts-not-checked` rather than showing a domain with nothing on it; when the
+  sweep stops at its cap it says `host-sweep-capped`. Same rule as
+  `tls-not-checked`: a missing finding reads exactly like a passing one.
+
+  Two logs are asked, certspotter first and crt.sh second. One is not enough:
+  asked five times in forty seconds, crt.sh answered twice — a 502, two
+  successes at 6.9s and 20.9s, and two thirty-second timeouts — while
+  certspotter answered the same question in 1.8. Across a sample of ten real
+  domains `hosts-not-checked` still fired twice, so the honest-failure path is
+  ordinary rather than exceptional, and the report names which log answered.
+
+  The staging and duplicate checks require a host to answer for **its own
+  root**. A sweep of twenty-two real domains produced exactly two false
+  positives and both were this, in different disguises:
+  `dev.gtm.github.com` answers 307 to `/login`, and that login page answers 200
+  with HTML and no `noindex`; `dev.jquery.com` 301s to `bugs.jquery.com`, a
+  different sibling, which the first guard missed because it only knew about the
+  canonical host and the landing path was `/`. Both hosts serve nothing, and
+  both were reported as leaked copies of the site. One condition covers them,
+  and it needs no vocabulary of `/login`, `/signin`, `/sso` — which would only
+  ever be the paths somebody thought of. The trade is a staging site redirecting
+  `/` to `/en/` that goes unreported, which is the right way round to be wrong.
+
+  On by default in the macOS window, the Raycast extension and the desktop
+  shells; off by default on the command line. Those are watched by a person,
+  where a few seconds buys a finding a crawl cannot otherwise see; `npx` is a
+  build step, where the same seconds are spent unasked. The served form carries
+  the default too, because the Tauri shell draws nothing of its own and a
+  default expressed only in the macOS window would be one Windows silently did
+  not have.
+
+  The inventory travels with every format the engine writes. In CSV it is rows
+  at level `host`, extending the column the passing and not-checked rows already
+  extend, rather than a second table with its own header — a CSV holding two
+  shapes is a CSV that nothing can read in one go.
+
+  Off by default, and staying that way — these logs are free, unauthenticated
+  and rate-limited by IP, and gov.uk's 4,674 hostnames took 89 seconds to
+  sweep. The window reaches it from **Settings → Crawl** and the Raycast
+  extension from its preferences; a hosted deployment leaves it off unless
+  `ALLOW_HOSTS` is set, where a stranger would be spending one shared address's
+  allowance.
+
+  DNS is asked over HTTPS rather than through `node:dns`, which is the reason
+  these checks work in the hosted Worker when the certificate checks do not:
+  DoH is a `fetch` and a JSON body, so every runtime this engine runs in asks
+  the same resolver the same question.
+
+## [1.38.2] — 2026-08-30
+
+### Fixed
+- **The Raycast extension was running an engine seven releases old.** It
+  declared `^1.31.0`, and the score arrived in the engine at 1.34.0 — so the
+  extension carried score UI the engine it depended on could never populate.
+  Because the extension shares its library folder with the app and the command
+  line, that showed up as an inconsistency rather than an absence: in **Recent
+  Reports** a run crawled by the app had a score and a run crawled by the
+  extension did not, in the same list.
+
+  Now `^1.38.1`, which also brings the site-wide cause collapse and the plural
+  fixes. The lockfile had been held still while the Store submission was in
+  review; that submission is a pull request in another repository and is not
+  affected by this.
+
+- **The Windows update dialog did not say to close the app first.** It said
+  running the new installer over this one was the whole update, which is true
+  only once this one is closed: the installer offers to remove the old version
+  before writing the new one, and an uninstaller cannot delete files that are
+  open. It stops with *"Unable to uninstall!"*.
+
+  Reported by somebody updating 1.38.0, who had pressed **Download** in that
+  very dialog and so still had the app running when the installer ran. The
+  dialog had walked them into it.
+
+- **The winget job failed a release it had no business failing.**
+  `winget-releaser` only ever *updates* a package: with nothing yet in
+  `microsoft/winget-pkgs` it exits 1 with "Package Nurkamol.SeoAudit does not
+  exist", which turned an otherwise-finished 1.38.1 red for a step that
+  structurally could not succeed. It now asks that repository whether the
+  package is there and warns instead — precisely, rather than with
+  `continue-on-error`, so a real failure still fails once the package exists.
+
+  The first version has to be submitted by hand, once. `desktop/README.md` has
+  the komac command; a test checks that the section the warning names actually
+  exists, because a pointer to a missing heading reads as an answer and ends
+  the search.
+
+## [1.38.1] — 2026-08-29
+
+### Fixed
+- **Update said a new version had appeared and then did nothing.** The banner
+  reads GitHub's releases; `brew upgrade` reads Homebrew's own clone of the tap,
+  and that clone is refreshed by an auto-update which runs at most once a day.
+  So for up to twenty-four hours after a release the two disagree: the window
+  offers 1.38.0, Homebrew answers *"Not upgrading seo-audit, the latest version
+  is already installed"*, and the process exits 0 — so nothing reported a
+  failure and nothing moved.
+
+  `brew update` now runs first, as a step rather than a hope, and the command
+  shown on screen says both so that running it by hand does the same thing.
+  Found by pressing Update on a real 1.36.0 with 1.38.0 published, watching it
+  do nothing, and going after the reason.
+
+- **Linux was told to run a command that could not work.** An apt-installed
+  copy was offered `sudo apt-get install --only-upgrade seo-audit`, and no apt
+  repository anywhere carries this package — the `.deb` is downloaded from a
+  release and installed by hand. apt would answer that it cannot locate it. The
+  same failure as above in a different package manager: an instruction that
+  reads like an answer and is not one. That copy now goes to the release page,
+  where the next `.deb` actually is.
+
+  With nothing left that could produce it, the "Show me" path and its dialog are
+  gone. An option nothing can reach is an option that does not exist.
+
+- **The winget path could never have worked, token or no token.** Detection ran
+  `winget list --id Nurkamol.SeoAudit --exact` and then asked whether the output
+  contained `seo-audit`. It never does: winget prints an Id column reading
+  `Nurkamol.SeoAudit`, the Name is `SEO Audit`, and the lowercase hyphenated
+  spelling appears nowhere. So the check was false for every winget install
+  there could ever be — and would have stayed false after a manifest shipped,
+  with the branch dead for a reason nobody was looking at any more. It matches
+  on the identifier now, case-insensitively, which is what winget is.
+
+  The identifier is one constant rather than three copies, and the guard that
+  keeps it in step with the workflow reads that constant and also fails if
+  anybody writes it out by hand again.
+
+- **The bundle declared no publisher, licence or description**, all of which a
+  winget manifest requires and all of which Windows shows in Add/Remove
+  Programs. Set, so the first submission has something true to carry.
+
+## [1.38.0] — 2026-08-29
+
+### Added
+- **The kept-runs list sorts by any of its columns, and remembers how you left
+  it.** There were no column headers at all: the list was a heading per site
+  with its own small table under it, so the only order was newest-first and the
+  only grouping was by host. It is one table now — Site, When, Pages, To
+  change, Score — and sorting by Site is the grouping it used to have, as one
+  of five orders rather than the only one.
+
+  Links, not script: an order is a different view of the same list, so it is a
+  different URL. It can be bookmarked, and it works before any JavaScript has
+  run. Clicking the column you are already on turns it around; a new column
+  opens the way that column is most useful, which is largest-first for dates
+  and numbers and A-to-Z for a name.
+
+  The filter and the order are kept in a cookie rather than in `localStorage`,
+  for the same reason: a preference that only works once a script has run would
+  be the one control on the page that does not. It comes back through the same
+  validators the query string goes through — a cookie is a URL somebody kept,
+  and it may have been edited since, so it names a column that exists or it is
+  ignored.
+
+  The score cell lost its `/100`. The column is headed Score; repeating the
+  denominator on every row is the header said again, once per line.
+
+- **The window takes its type and its accent from the machine it is on.** The
+  font stack stopped at `"Segoe UI"`, which is Windows 10's face — Windows 11
+  uses Segoe UI Variable Text — and offered Linux `Roboto`, an Android face few
+  desktops have, ahead of Cantarell or Noto. And `--accent` was a hardcoded
+  blue while every one of those systems lets a person pick their own; where the
+  engine drawing this knows the answer, `AccentColor` is now that person's
+  choice, `AccentColorText` is the colour guaranteed to be readable on it, and
+  checkboxes and the date field take it too.
+
+  The chrome only. A report is a document that gets sent to other people and
+  keeps its own palette, so it looks the same on their machine as it did on
+  yours.
+
+  Keyboard focus is now one visible high-contrast ring rather than whatever the
+  webview drew for each control type, and scrollbars take the page's colours
+  instead of the light ones a dark window makes obvious.
+
+  Not attempted: a design per operating system. "Native on Linux" is not one
+  target — GNOME and KDE disagree — and a webview half-imitating WinUI lands in
+  the uncanny valley, which reads as less finished rather than more. It would
+  also split the browser and the app, which is the one thing this project
+  refuses everywhere else.
+
+### Fixed
+- **Save as … wrote straight to Downloads without asking, and said nothing
+  afterwards.** Reported by somebody using the Windows build, which is where the
+  export links have always been plain downloads — the macOS app has its own save
+  panel and never had this. The file now lands in a temporary directory, a
+  native dialog asks where it should go, and a line in the bottom-left corner
+  says where it went. Cancelling deletes the temporary copy, because a "Save
+  as" that leaves a file behind after being cancelled is the same surprise
+  wearing a different coat.
+
+  The obvious implementation cannot be written: a dialog inside the download
+  request, so the destination is chosen before any bytes move. That handler runs
+  on the main thread, and the dialog plugin says in as many words that a
+  blocking dialog there freezes the application.
+
+- **"Open link in new window" did nothing.** From the same report. A new-window
+  request is not a navigation, so the handler that sends external links to the
+  browser never saw it and nothing else was listening. It now goes the same way
+  every other external link goes — to the browser, which has an address bar.
+
+- **The kept runs were drawn with the webview's default table styling** —
+  edge-to-edge columns and no separators, which is what a spreadsheet looks
+  like and not what that page is. `CHROME` had no table rules at all: they were
+  in the stylesheet `page()` serves, and `/reports` is drawn by `shell()`. The
+  date now leads the row at full contrast because it is the link you aim at,
+  the detail sits beside it muted, the score is right-aligned and tabular, and
+  the filter is a secondary control so the one primary button on the page is
+  the one that does something irreversible.
+
+- **The kept-since filter shipped in 1.37.0 with no styling.** Its CSS went into
+  the stylesheet `page()` serves; `/reports` is drawn by `shell()`, which serves
+  a different one. The markup was right, the class was right, and the rule
+  simply never applied. That is twice now — the export links did it one release
+  earlier — so a test now reads CHROME and fails when a class the served pages
+  use is styled somewhere the served pages do not read.
+
+## [1.37.0] — 2026-08-29
+
+### Added
+- **The Raycast extension can ask Search Console.** The engine has had
+  `--search-console` since 1.21.0 and the extension never exposed it — a
+  launcher showing every finding except the one number that is not a proxy for
+  attention. A checkbox switches it on and a field names the property, the same
+  shape the flag has: bare means the site being crawled, a value names a
+  property.
+
+  It does not ask for credentials. Getting them opens a browser and writes a
+  file, which is a terminal errand rather than a control in a window — the same
+  answer the macOS app gives. Without them the engine reports
+  `search-console-unconfigured` and names what is missing, so this fails in the
+  report rather than going quiet.
+
+  Checked in both directions, because both failures are silent: a preference
+  the code reads and the manifest never declares is a control nobody can reach,
+  and one declared but never read is a control that does nothing.
+
+- **`--reports` lists the runs kept on this machine**, and `--reports
+  2026-08-01` lists what was kept since. The library was reachable from the
+  macOS window and the served list and from nowhere on the command line, which
+  is the one place the rest of this tool lives. `/reports` gains the same filter
+  as a date control, and both call one function so the browser and the terminal
+  cannot disagree about what "since" means.
+
+  That function is not in `src/library.mjs`. That module opens files, so it
+  imports `node:fs`, and the Worker showing the same list has no filesystem and
+  would not have survived the import — `src/kept.mjs` is the pure half both
+  sides need.
+
+  A date it cannot read is refused rather than ignored, because listing every
+  run when somebody asked for one week looks like an answer. A date that hides
+  everything says how many it hid, since an empty list and an empty library read
+  identically and only one of them means "widen the date".
+
+- **A check that fires on every page is one thing to change, not one per
+  section.** Grouping by URL prefix is right when a check hits part of a site —
+  that is the Shopify `/products/` insight this project's grouping was built on
+  — and wrong when it hits all of it. gohugo.io produced **200 things to change
+  and 104 of them were four checks that each applied to all 150 pages**;
+  `canonical-missing` alone arrived as twenty-six separate pieces of work, one
+  per prefix, making the reader do the arithmetic that tells them it was
+  site-wide. The same report is now 100 things to change, and those four read
+  `every page crawled (150), 1,695 links in`.
+
+  Exactly every page, never nearly. On 149 of 150 "every page" is a false
+  sentence, and a report is only worth reading because its sentences are true.
+  It costs no extra requests — the grouping was already computed.
+
+### Fixed
+- **"1 image(s) without width/height"** was the most repeated finding title in a
+  real report and read like a form nobody finished. Fifty of these across seven
+  files now pick the right word. Zero is plural, which is the case that gets
+  written wrong by reaching for `n > 1`.
+
+- **"1 links in"** — the same defect one line further on, hardcoded rather than
+  spelled `(s)`, so no search for the first would have found it. It had been
+  shipping for as long as reach has been reported, and no fixture ever had
+  exactly one inbound link. Found by running the tool against a real site and
+  reading the output, which is the only way anything here has ever been found.
+
+- **A PDF's section headings could be left alone at the foot of a page**, with
+  the findings they introduce overleaf. A cause block listing every affected
+  page can be most of a page tall, so a heading placed just before one had
+  nowhere to go — the packer was greedy and had no keep-with-next rule. Three
+  of the 53 pages in a gohugo.io export ended that way: `Content 79`,
+  `Indexability 26`, `Images 52`.
+
+  A heading now travels with the block it introduces. `PDF.paginate` came out
+  of `write` to make it testable without a renderer, because the bug is
+  arithmetic rather than drawing — including the cases that must *not* move a
+  heading, and the one where a page holds nothing but headings and must not be
+  emitted blank.
+
+  It does not make the document shorter, and the page count is unchanged at 53.
+  The white space above a page break comes from cause blocks being atomic and
+  nearly page-tall; only splitting them would reclaim it, and a finding split
+  across a page break is worse than a short page.
+
+## [1.36.0] — 2026-08-29
+
+### Added
+- **Every release now says how to install it, on the page where it is
+  downloaded.** The macOS app is ad-hoc signed rather than notarised — that
+  needs a paid Apple Developer account this project does not have — so macOS
+  quarantines the downloaded zip and Gatekeeper refuses it with *"SEO Audit is
+  damaged and can't be opened"*, offering to move it to the Trash. It is not
+  damaged, and that message reads exactly like malware.
+
+  Homebrew never had this problem: the cask verifies the checksum and clears the
+  flag. But the release page and the README's download badge both led somewhere
+  that explained none of it. Both now do, with the checksum printed first, so
+  clearing the flag is something done after verifying the file rather than on
+  the say-so of a README.
+
+  Windows gets the same treatment for SmartScreen, and the AppImage's `chmod +x`
+  is written down rather than assumed.
+
+- **Every file on a release has a published checksum.** The macOS zip always had
+  one, because the Homebrew cask needs it. The `.deb`, the `.AppImage` and the
+  `setup.exe` had none — so "check it before you wave the warning away" was
+  advice you could not actually follow on the two platforms whose warning
+  dialogs are the reason to say it. On Windows it reduced to "run it anyway".
+
+  A `SHA256SUMS.txt` is attached to each release and the same lines are printed
+  in its notes, so one command covers all four:
+
+  ```bash
+  shasum -a 256 --ignore-missing -c SHA256SUMS.txt
+  ```
+
+  Hashed from what is actually attached rather than from what each runner built,
+  which also proves the upload arrived intact. One job rather than a step in each
+  build: two matrix jobs editing the same release notes race, and the loser's
+  edit is gone with nothing to show it.
+
+- **The screenshots are a real crawl of a real site.** The app shot was a
+  25-page run whose numbers had drifted from what the app draws; it is now
+  astro.build — 60 pages, 232 findings, 37 things to change, scored 87 — and the
+  one error at the top is a link to a page that does not exist, which is the bug
+  this tool was written to catch. A compare shot goes with it, docs.astro.build
+  against astro.build, matched by path because the hosts differ. Settings was
+  captioned "seven panes" and has had nine since Search Console shipped.
+
+- **The site says there are three apps now, and what to do when one will not
+  open.** nurkamol.github.io/seo-audit offered a single "Download for macOS"
+  button and described the app as macOS-only, which had been true for about a
+  day. It now has a card per platform, the Homebrew route marked as the easier
+  one, and a section for the warnings an unsigned build produces on macOS and
+  Windows.
+
+  The verify step and the quarantine command are two blocks with two copy
+  buttons rather than one block with one, because a single paste that runs the
+  checksum and then immediately clears the flag has verified nothing.
+
+- **The desktop workflow can attach bundles to a tag it is given.** A release
+  whose upload failed can be completed by running the workflow manually, rather
+  than by force-moving a tag that people may already have fetched.
+
+### Fixed
+- **Three enum variants warned on every build that they were never
+  constructed.** Each is built under a `#[cfg]` — two on Windows, one on Linux —
+  while every platform matches on all of them, because matching is not
+  constructing. Silenced per variant and only where the claim is true, so a
+  variant that stops being reachable on the platform that owns it still warns.
+
+- **The first tagged release built its Windows and Linux bundles and then could
+  not attach them.** `gh release upload` came back with "HTTP 403: Resource not
+  accessible by integration" — the workflow never asked for `contents: write`,
+  so its token was read-only. Twenty minutes of building, installing and running
+  the bundles, all of it correct, and then a refusal on the last step.
+
+  The same commit also matched tags with a bare `v*`, which matches the floating
+  `v1` tag, so force-pushing `v1` started a second full build that would have
+  spent fifteen minutes failing to attach bundles to a release named `v1`.
+
+  Both mistakes were already solved elsewhere in this repository, and
+  `mac-release.yml` carries a comment describing the second one exactly. So both
+  are now checked by `test/workflows.test.mjs` rather than written down a third
+  time: a tag trigger may not be a bare `v*`, and a workflow that writes to a
+  release must ask for permission to.
+
+- **Refreshing a release's checksums no longer rebuilds it first.** The
+  checksums job needs `needs: build` on a tag, where the bundles have to be
+  attached before anything can hash them. On a manual re-run they are already
+  attached, and it was spending fifteen minutes compiling two Tauri bundles to
+  hash four files it downloads from the release anyway.
+
+  `needs:` cannot be conditional. A skipped job completes instantly, though, so
+  the build is what became conditional — `only_checksums` skips it, and
+  `always()` on the checksums job stops a skipped dependency from skipping it
+  too. It still refuses to run behind a build that actually failed: hashing
+  half-attached assets publishes a checksum for a release nobody should trust
+  yet.
+
+- **The checksums job had no repository to talk to.** It needs a release's
+  assets rather than the source, so it had no `actions/checkout` — and `gh`
+  works the repository out from the git remote, so it failed with "fatal: not a
+  git repository", which names a problem that was not the problem. `GH_REPO`
+  says it directly. Checked now, like the other two: a job running `gh` with
+  neither a checkout nor `GH_REPO` fails the suite.
+
+## [1.35.0] — 2026-08-29
+
+### Added
+- **A desktop app for Windows and Linux.** `desktop/` is a Tauri shell that
+  starts `bin/seo-audit.mjs --serve 0`, reads the port off stdout and points a
+  webview at it — exactly what `mac/SeoAudit/Engine.swift` has always done. It
+  draws nothing: the report is the HTML the server already produces, so both
+  platforms get the same sidebar, score ring and library, from the same folder
+  on a machine that has both. The Swift app stays the macOS release.
+
+  It carries the lessons of the window next door. Port zero, because guessing is
+  how two copies fight over one. Node found by path rather than by `PATH`,
+  because a window launched from a dock inherits almost none. And a failure that
+  opens a window saying why, because an app that opens and does nothing is the
+  worst version of that.
+
+  A menu of File, Edit and Help — Edit predefined, because on Linux and Windows
+  a webview without one is a text field where Ctrl-C does nothing. Every other
+  item is navigation or a link. **External links leave the app:** a report is
+  full of the audited site's own URLs, and following one used to replace the
+  report with somebody else's website, in a window with no address bar to get
+  out of.
+
+  Packaged with a Node inside it: a 23 MB `setup.exe`, a 45 MB `.deb`, a 115 MB
+  AppImage. Each platform builds on its own runner, then **installs what it
+  built, runs it, and waits for the engine to appear** — because building a
+  bundle only proves it bundles, and four separate bugs survived to that step.
+
+- **The desktop shell knows when there is a new version, and offers the one
+  thing that is safe.** The macOS app settled the principle — the thing that
+  installed it is the thing that replaces it — and it generalises unevenly,
+  because the platforms differ in what a program may do without a password it
+  cannot ask for. A winget install runs `winget upgrade` in place and offers to
+  relaunch; an apt install is shown the command, because `apt` needs root and a
+  GUI app that shells out to `sudo` hangs on a prompt nobody can see; an
+  AppImage, an installer copy or a hand-placed one gets the release page.
+
+  It does not download a binary and put it in place itself. That needs a
+  signature to check or a checksum to compare, and an updater that overwrites an
+  application on the strength of a plain HTTPS response is a supply-chain hole
+  with a progress bar on it.
+
+  Once a day, on a thread, after the window is up, with **Check for Updates…**
+  in the menu for asking anyway. It uses GitHub's API and falls back to the Atom
+  feed, because the anonymous quota is sixty an hour per address and being
+  refused is ordinary — and a version learned from the feed is announced with
+  "whether it is a full release could not be checked" rather than asserted,
+  which is the wording the macOS app already uses.
+
+  Native dialogs, so the shell still owns no interface of its own. And no HTTP
+  client crate: the Node it already ships has `fetch`, and adding a TLS stack so
+  a 110 MB bundle can make one request a year is the larger thing.
+
+- **Every report can be saved, from any browser.**
+  `/reports/<id>/export?as=…` returns the file with a name that sorts, in all
+  seven formats. Links rather than a native dialog: a browser downloads them and
+  the desktop shell inherits the lot, so the feature landed once and every
+  platform got it. The macOS app has had an Export menu since it shipped and the
+  browser had none — somebody on Linux could read a report and not save one.
+
+  The format list moved to `src/exports.mjs`. It was written out twice already,
+  and a third copy would have been where they started disagreeing about whether
+  "Structured data" is called that.
+
+- **A tagged release carries the Windows and Linux bundles too.** Pushing a
+  version tag already ran three workflows; this is the fourth, and it attaches
+  the `setup.exe`, the `.deb` and the AppImage beside the macOS zip. It builds
+  them the same way a branch push does — including installing what it built and
+  waiting for the engine — so the file on a release page is one that was proven
+  to start, not one that was proven to compile.
+
+  It never creates the release, only waits for it. The macOS job writes the
+  title from the tag's annotation and the notes from the CHANGELOG section, and
+  a job racing it to create an empty one would win about half the time and take
+  both away. Waiting is the whole of the coordination between them.
+
+  A **winget manifest** goes with it, which is what makes the Windows half of
+  the updater reachable at all: `winget upgrade` can only move a copy winget
+  installed. Submitting one opens a pull request against `microsoft/winget-pkgs`
+  and so needs a token this repository does not have — so the job says out loud
+  that it was skipped, because a release that quietly did not publish looks
+  exactly like one that did.
+
+- **Two things that were written down twice are now checked.** The version
+  lives in four files, and the shell refuses to start when its version and the
+  engine's disagree — so a half-finished bump would have produced bundles that
+  cannot run, discovered after the tag was pushed. And the winget identifier
+  lives in the workflow that publishes it and the Rust that queries it; winget
+  answers a name it has never heard of with silence, so that drift would have
+  shipped as a Windows build that simply never finds an update. Neither had a
+  symptom worth debugging. Both now fail on the machine of whoever caused them.
+
+- **`npm run test:all` runs three suites**, adding `cargo test` over `desktop/`.
+  Same rule as the others: a toolchain that is not there, or an engine not yet
+  staged beside the shell, is reported as not run and never silently skipped.
+
+- **`--serve` is the desktop UI for Linux and Windows.** It always was, in the
+  sense that the macOS window is a thin client over exactly this server — but
+  it printed a URL and offered a form with two inputs, so nobody read it that
+  way and nobody could have.
+
+  It now **opens a browser** when a person ran the command, and never when
+  something else did. The same distinction the pipe check already made: the
+  macOS window spawns this and draws its own report, and would otherwise get a
+  browser it never asked for on every launch. `--no-open` is for the person who
+  wants neither. Three platforms, nine lines, no dependency — and failing to
+  open one is not a reason to refuse to serve, so the URL is printed either way.
+
+- **Every setting the command line takes is in the form.** It offered `url` and
+  `limit` while the engine took a dozen parameters, so somebody at a browser
+  reached a sixth of what somebody at a terminal did — and `/run` forwarded only
+  those two, which meant a control somebody set could quietly do nothing.
+
+  The controls are drawn from `src/options.mjs`, the one table that already
+  knows every flag and whether a window can reach it. Adding a flag with a
+  `field` now adds the control; a flag without one is simply not offered, which
+  is a decision written down beside the flag it is about. PageSpeed and Search
+  Console are drawn only where the deployment has said those credentials are
+  the visitor's own to spend, so a public Worker still offers neither.
+
+- **A Preview button beside Audit.** `/preview` has answered clients since it
+  shipped and no page ever reached it. A preview nobody can reach is a preview
+  nobody uses, and the whole point of one is being reachable before the minutes
+  are spent.
+
+- **Finished runs are kept, and the browser can compare two.** The macOS window
+  has kept every run since 1.23.0 and `--serve` kept none, so somebody on Linux
+  or Windows got one report and lost it the moment they audited something else.
+  A seven-minute crawl should only ever happen once, and that is not a
+  macOS-only claim.
+
+  `/reports` lists them, `/reports/<id>` reopens one as the same report every
+  other front end draws, and ticking two runs compares them through the same
+  `diff()` the CLI's `--baseline` uses — including the cross-site path matching,
+  so a rebuild can be compared with the site it replaces.
+
+  On macOS it writes **the folder the app already uses**, so a crawl started in
+  the window is in the browser's list a second later and the other way round:
+  nothing is synchronised, exported or copied, because there is one folder.
+  Elsewhere it is `%APPDATA%` and `$XDG_DATA_HOME`, which is where those systems
+  keep documents an application manages.
+
+  A deployed Worker has no library at all. `worker/index.mjs` must stay
+  web-standard — Cloudflare has no filesystem — so the local server hands it a
+  store and a Worker is handed nothing, which is also the right answer for a
+  shared host: keeping strangers' crawls is a thing nobody asked for.
+
+- **The app updates itself, rather than explaining how to.** Pressing Update
+  opened Terminal and pasted `brew upgrade --cask seo-audit` into it, which is a
+  tool telling somebody how to update it. It now runs Homebrew in the window,
+  streams what Homebrew says line by line, and offers **Relaunch** when it is
+  done.
+
+  Homebrew still does the part that matters — it verifies the download against
+  the checksum the build wrote, and it keeps its own records straight, which is
+  exactly why this app must not replace its own bundle behind its back. What
+  changed is where it runs. No `sudo`: the cask installs into `/Applications`
+  and clears the quarantine flag without one, so nothing can sit waiting for a
+  password nobody can type. Terminal and Copy are still there for anyone who
+  would rather watch it happen.
+
+  Verified by downgrading a real install to 1.33.1 and pressing the button.
+
+### Fixed
+- **The first desktop bundle opened, started nothing, and waited.** It staged
+  `bin` and `src` and not `worker`, which `--serve` imports, so it spawned its
+  engine and waited fifteen seconds for an address that was never coming. The
+  staging script now **starts what it staged and waits for it to announce a
+  port** — a list of directories is exactly the kind of thing that looks right
+  and is not. Verified by removing `worker` again and watching it fail.
+
+- **The Windows build installed, started, and refused its own engine.**
+  `resource_dir()` returns a Windows *verbatim* path — the `\\?\` form that
+  lifts the 260-character limit. Rust is happy with it and Node is not: the
+  script runs, but `import.meta.url` comes out malformed and anything resolving
+  a sibling file fails. `--version` reads `../package.json`, so it answered
+  nothing, and the shell concluded its engine was broken. On that evidence it
+  was right to.
+
+- **The engine outlived the app when the app was killed rather than closed.**
+  Closing fires `Destroyed` and quitting fires `Exit`; nothing fires when a
+  process is terminated outright, and a 110 MB engine then sat holding its port.
+  A job object with `KILL_ON_JOB_CLOSE` moves that promise from this code to the
+  kernel. Linux passed the same test only because SIGTERM lets Tauri run `Exit`
+  — the guarantee was missing on both and visible on one.
+
+- **A windowed app had nowhere to say what went wrong.** Built with
+  `windows_subsystem = "windows"` it has no console and no stdout, so a failure
+  is a sentence in a window and nothing else — fine for a person, useless for
+  the job that just installed it. `SEO_AUDIT_SHELL_LOG` now names a file the
+  startup path narrates itself into, and both Windows bugs above were found by
+  reading it.
+
+- **A run started from the browser could not save three of its seven formats.**
+  The sitemap, the `llms.txt` and the structured data are built during the crawl
+  from data that is gone by the time the report arrives, and the served form
+  never asked for them — so those links were permanently refused for every Linux
+  and Windows user, while the macOS window has always asked. Found by clicking
+  them.
+
+- **The category guard read the export list as seven checks** needing categories,
+  because it matched every `id:` in `src/`. It now asks
+  `scripts/check-levels.mjs`, which only counts an id carrying a level — a
+  scanner that can tell a finding from a file format.
+
+- **The update banner never appeared on a machine whose GitHub quota was
+  spent.** The anonymous API allows sixty calls an hour **per address**, shared
+  with every other tool on the machine, so exhausting it is ordinary — this one
+  was at 0 of 60. The app falls back to the Atom feed there, and a feed release
+  is never allowed to announce an update, because the feed cannot tell a
+  prerelease from a release.
+
+  So it said nothing at all. No banner reads exactly like "you are up to date",
+  which is the failure this project's entire report format exists to avoid,
+  applied to itself. A newer version found only in the feed is now announced as
+  what it is: *"Version 1.34.0 appeared — GitHub's API was out of quota, so
+  whether this is a full release could not be checked."* The person decides.
+
+- **Downgrade offered a command that has never worked.** There is one cask and
+  it tracks the latest version, so `brew install --cask seo-audit@1.33.1` was
+  offered for older releases and answered *"Error: No casks found"*. Found by
+  pressing it. Homebrew can move forward and not back, so an older release now
+  offers its zip, which works for any version.
+
+- **A perfect score read as "0 points across 0 checks"**, which is arithmetic
+  rather than a sentence. It now says nothing took points off.
+
+## [1.34.0] — 2026-08-29
+
+### Added
+- **A score out of 100, and the checks that passed to earn it.** Every report
+  now opens with a number, a grade and a ring: `81/100 (B)`, followed by the
+  arithmetic that produced it. A run starts at 100 and pays for what is wrong
+  with it — an error-level check costs 12 points, a warning 4, spread across
+  the pages it is on — so what a check costs is exactly what fixing it is
+  worth, and every piece of work in *Start here* now carries the points it
+  returns.
+
+  This project has refused a score everywhere else and the refusal still
+  stands for the thing people usually mean by one: nothing here predicts a
+  ranking, estimates traffic, or grades a site against its competitors. The
+  weights are not a new judgement either — every check already carries a level,
+  argued over check by check when it was written, and `scripts/check-levels.mjs`
+  reads those levels back out of the source so a check promoted from warning to
+  error cannot keep its old weight. A test asserts it on the machine of whoever
+  changes one.
+
+- **What passed, and what was never checked.** A report that only lists faults
+  gives no way to tell a check that passed from one that never ran, and a
+  missing finding reads exactly like a passing one. Both are now named: a
+  **Passing** section listing every check the site cleared, in its own words
+  (*"Every page has an og:image"*, not `og-image-missing`), and a **Not checked**
+  section saying why the rest did not apply — no page carries an image, no
+  redirect map was given, PageSpeed was not asked.
+
+  A check that could not run is left out of the score entirely rather than
+  counted as passed. A site with no images has not passed the alt-text check,
+  and scoring it as though it had would hand out points for doing less.
+
+- **Errors and warnings first, notes after them.** Findings used to arrive
+  interleaved, and a note is *"worth knowing, may be deliberate"* — reading
+  forty of them mixed into the faults is how a reader loses track of which is
+  which. The terminal, the Markdown and the HTML now put what is wrong first
+  and everything only worth knowing under its own heading, which says out loud
+  that none of it costs the score anything.
+
+- **`--write-schema <file>`** — the JSON-LD this site could add: `WebSite`,
+  `Organization` and `BreadcrumbList`. Every schema generator on the internet
+  asks you to type the answers in; this one refuses to ask, because the moment
+  it asks it is no longer describing the site — and structured data that
+  describes a site inaccurately is worse than none. It is a machine-readable
+  claim the page does not support, which is a manual-action category at Google.
+
+  So the rule is narrower than the rest of this project's and it is absolute:
+  every value emitted is a string this crawl read off this site. An
+  organisation is named only when the site names itself in `og:site_name`,
+  because the home page's title with its tagline still attached is a claim
+  about a company's name.
+
+  The first live run made the point better than any test: a breadcrumb built
+  from `<title>` produced *"Assets | Jekyll • Simple, blog-aware, static
+  sites"* as a step. A title is not a breadcrumb name. Now a step is named by
+  the page's `<h1>` when it has exactly one, or by what the site's own
+  navigation calls it when the links agree and the words are not "read more" —
+  and by nothing else. `Jekyll › Docs › Assets`. On that site 142 pages were
+  skipped rather than given a name invented from a slug.
+
+  The refusal can be the good answer here, so it says which it is: a site that
+  already declares everything this could write gets told exactly that, with the
+  counts, rather than the same sentence a site with no evidence gets.
+
+- **`--write-llms <file>`** — the `llms.txt` this site should have had.
+  Sibling to `--write-sitemap`, on the same premise: the crawl has already read
+  every page's title, description, section and indexing directives, which is
+  exactly what the file is made of. Every line is a string the site already
+  serves — a page that gave us no description gets a line without one rather
+  than a sentence somebody made up about it, and the H1 is the site's own name
+  for itself rather than a guess.
+
+  It refuses for the same reasons the sitemap does, and the refusals matter
+  more than the file: this is a document handed to an assistant as the
+  authoritative summary of a site, and one built from a third of the site is
+  worse than none because it looks complete. A truncated crawl writes nothing
+  and names the run that would work.
+
+  Reachable everywhere: the flag, `llms-out=1` on the Worker, the macOS Export
+  menu (which says *why* when the engine refused), the Raycast extension, and
+  a `write-llms` input on the Action. `--write-sitemap` gained the Action input
+  it should always have had while the wiring was open.
+
+- **Search Console now answers where you rank, and what for.** The same
+  connection, asked one more question — no second account, no scrape, no
+  keyword provider, and no number that anybody here worked out.
+
+  Every response Google has ever sent carried `position`, and it was being
+  thrown away. It now travels with each finding, so a template on page two can
+  be ordered ahead of one nobody has been shown, and the scope line says *"12
+  pages, 4,300 impressions, best at position 6.4"*.
+
+  **`search-console-striking`** names the crawled pages at positions 11 to 20 —
+  page two, where the click-through rate is roughly nothing and the ranking is
+  already earned — with the query each is closest on, most-shown first. It is
+  the only list in this tool that is an opportunity rather than a fault, and
+  moving one of them up two places is usually less work than a new page.
+
+  A live property found the part no test would have: Google returns HTTP 200
+  and **zero** query rows for a site under its anonymity threshold — 99
+  impressions over 28 days was well under. Silence there reads exactly like
+  "this site is found for nothing", so the report says which it is. The query
+  call is best-effort besides: if it fails, the positions still stand.
+
+- **Which AI crawlers a site lets in.** GPTBot, OAI-SearchBot, ClaudeBot,
+  Claude-SearchBot, PerplexityBot, Google-Extended, Applebot-Extended, CCBot
+  and five more, asked of `robots.txt` through the same `robotsVerdict()` every
+  other robots question in this project goes through — so a rule this reads and
+  a rule Google reads are the same rule, longer-`Allow`-wins included. Nothing
+  is fetched that was not already being fetched and nothing is estimated: a
+  site's position on being read by the answer engines is already written down
+  in a file it already serves.
+
+  It is a **note**, and stays one. A publisher who does not want their work in a
+  training set and says so has done the correct thing correctly, and a check
+  that cries wolf gets the whole report ignored. What the finding adds is the
+  distinction everybody gets wrong — an *answering* crawler fetches a page
+  because somebody asked a question just now, so blocking it removes the site
+  from that answer today; a *training* crawler does not, and blocking it changes
+  nothing about being cited. And it says whether anybody actually decided: a
+  block that arrives through `User-agent: *` rather than the agent's own name is
+  usually a CDN or plugin default nobody has seen.
+
+  The one thing here that is a fault gets a warning: `ai-crawler-conflict`, a
+  site serving `llms.txt` — a file whose only purpose is to tell an assistant
+  what to read — while `robots.txt` turns that assistant away. The invitation
+  never gets read, and unlike the block itself, nobody chose it.
+
+  New area, **AI & answer engines**, which `llms-missing` moves into: it is
+  addressed to assistants rather than to crawlers and belongs beside the agents
+  that read it.
+
+- **`/checks`**, served beside `/options`: every scored check with its weight,
+  its area and what it says when it passes. "What does this thing actually
+  check" is now a question with a fetchable answer rather than one that needs a
+  source file read.
+
+### Changed
+- **The CSV is the whole checklist, not only the faults.** A `points` column
+  carries what each failing check is taking off the score, so a spreadsheet
+  sorts by what fixing something is worth rather than only by how often it
+  occurs. Checks that passed arrive as rows at level `pass`, and ones that did
+  not apply as `not-checked` with the reason in `detail`.
+
+  Additive on purpose: `points` is appended after `detail` rather than put
+  beside `indexable` where it reads better, so every column keeps the index it
+  has had since the file shipped. Anything filtering on `error`, `warn` or
+  `info` is untouched.
+
+- **The portfolio table has a score column**, and orders by it where every run
+  has one. "Which of my twenty sites is worst" is the only question a portfolio
+  exists to answer, and counting errors weighs a site-wide failure the same as a
+  warning on one page of four hundred. A run that never answered prints a dash,
+  never a zero.
+
+### Fixed
+- **`<title>` and every heading arrived with their HTML entities undecoded.**
+  `attr()` has decoded since it was written, so meta descriptions were always
+  fine — but a title and an `<h1>` are element text and went through none of
+  it. So `Widgets &amp; Co` was the title in the terminal, in the CSV, in the
+  JSON, and in the length `title-long` measures against what Google shows,
+  where it was five characters too long. Hexadecimal numeric references were
+  not handled at all, and `&#x2019;` is what a CMS emits for the apostrophe in
+  *Widget's*.
+
+  Found by generating an `llms.txt` for a real site and reading the first line
+  of it — not by the test suite, which is the usual way round here.
+
+- **Every export dropped the score except the two that were written first.**
+  It reached the terminal and the HTML and stopped there: the CSV had no column
+  for it, the portfolio had no column for it, the Raycast extension's exports
+  did not pass it to the writers, and the PDF the macOS app draws itself did not
+  know about it.
+
+  Worst of the four: the window re-encoded the report from its own Swift models
+  on the way to `/render`, which silently dropped every field it had not been
+  taught about — so an HTML report exported from the window lost the score panel
+  the window itself was showing. The JSON export has written the engine's bytes
+  verbatim since it shipped, with a comment saying exactly why; the other three
+  formats now do the same. There is a test per writer.
+
+- **`--against` never ignored hosts, though it said it did.** Comparing a
+  rebuild against the site it replaces is the same question as comparing
+  yesterday against today — *did this change anything* — but `diff()` keys a
+  finding on its whole URL, and every URL on `new.example.com` differs from its
+  twin on `example.com` by the host. The flag has passed `{ ignoreHost: true }`
+  since it shipped and `diff()` has never read a third argument, so the answer
+  came back with every finding fixed and every finding added at once, which is
+  no answer at all.
+
+  Two runs of different origins are now matched by path — trailing slash
+  ignored, query kept, since `/search?q=a` and `/search?q=b` are two pages on
+  any host. It decides for itself when it is not told, so the hosted `/diff`
+  and the macOS window get it without either having to know the rule.
+
+- **The macOS window could only compare two runs of the same site.** Its
+  Compare menu filtered the library by host, so a rebuild kept beside the site
+  it replaces greyed the button out — the exact comparison somebody keeps two
+  reports around to make. Runs of other sites are now offered under their own
+  heading, and the sheet says it matched by path when the hosts differ.
+
 ## [1.33.1] — 2026-08-24
 
 ### Fixed
@@ -2414,7 +3655,17 @@ First working version.
 - Performance is out of scope on purpose — see the README.
 - Zero dependencies: Node 18+ and nothing else, so `npx` works on a bare machine.
 
-[Unreleased]: https://github.com/nurkamol/seo-audit/compare/v1.0.1...HEAD
+[Unreleased]: https://github.com/nurkamol/seo-audit/compare/v1.42.1...HEAD
+[1.42.1]: https://github.com/nurkamol/seo-audit/compare/v1.42.0...v1.42.1
+[1.42.0]: https://github.com/nurkamol/seo-audit/compare/v1.41.0...v1.42.0
+[1.41.0]: https://github.com/nurkamol/seo-audit/compare/v1.40.1...v1.41.0
+[1.38.2]: https://github.com/nurkamol/seo-audit/compare/v1.38.1...v1.38.2
+[1.38.1]: https://github.com/nurkamol/seo-audit/compare/v1.38.0...v1.38.1
+[1.38.0]: https://github.com/nurkamol/seo-audit/compare/v1.37.0...v1.38.0
+[1.37.0]: https://github.com/nurkamol/seo-audit/compare/v1.36.0...v1.37.0
+[1.36.0]: https://github.com/nurkamol/seo-audit/compare/v1.35.0...v1.36.0
+[1.35.0]: https://github.com/nurkamol/seo-audit/compare/v1.34.0...v1.35.0
+[1.34.0]: https://github.com/nurkamol/seo-audit/compare/v1.33.1...v1.34.0
 [1.0.1]: https://github.com/nurkamol/seo-audit/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/nurkamol/seo-audit/compare/v0.3.0...v1.0.0
 [0.3.0]: https://github.com/nurkamol/seo-audit/compare/v0.2.0...v0.3.0
